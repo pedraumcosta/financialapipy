@@ -7,7 +7,8 @@ from accounts.serializers import (
     AccountUpdateSerializer,
     TransferSerializer,
 )
-from accounts.usecases import transfer
+from accounts.usecases import DomainError, transfer
+from accounts.views import ERROR_STATUS
 
 pytestmark = pytest.mark.django_db
 
@@ -27,6 +28,7 @@ def test_get_all_accounts(api_client, casper, basil):
     serializer = AccountSerializer(Account.objects.order_by('pk'), many=True)
     assert response.status_code == status.HTTP_200_OK
     assert response.data == serializer.data
+    assert [account['name'] for account in response.data] == ['Casper', 'Basil', 'Watson', 'James']
 
 
 # GET a single account
@@ -269,3 +271,9 @@ def test_transfer_is_not_available_over_get(api_client, casper, basil):
     response = api_client.get(f'/api/v1/transfer/{casper.pk}/{basil.pk}/10000')
     assert response.status_code == status.HTTP_404_NOT_FOUND
     assert balance_of(casper) == 100000
+
+
+# Refusals
+
+def test_every_domain_error_has_a_status():
+    assert set(ERROR_STATUS) == set(DomainError.__subclasses__())
