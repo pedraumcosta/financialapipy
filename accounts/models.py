@@ -18,10 +18,17 @@ class Account(models.Model):
     Defines the attributes of an account
     """
     name = models.CharField(max_length=255)
-    balance = models.FloatField(default=0, validators=[MinValueValidator(0)])
     balance_minor = models.BigIntegerField(default=0, validators=[MinValueValidator(0)])
     currency = models.CharField(max_length=3, default='USD', validators=[validate_currency_code])
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     objects = AccountManager()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(balance_minor__gte=0),
+                name='account_balance_minor_non_negative',
+            ),
+        ]

@@ -1,13 +1,14 @@
 import importlib
 
 import pytest
-from django.db import connection
+from django.db import IntegrityError, connection
 from django.db.migrations.executor import MigrationExecutor
 
 backfill = importlib.import_module('accounts.migrations.0005_backfill_balance_minor')
 
 LEGACY = '0002_account_balance'  # the schema at tag v2021-prototype
 BACKFILL = '0005_backfill_balance_minor'
+CONTRACT = '0006_drop_float_balance_add_check'
 
 
 @pytest.mark.parametrize('balance, balance_minor', [
@@ -68,3 +69,18 @@ def test_backfill_is_reversible(migrate_accounts):
     Account = migrate_accounts(LEGACY)
 
     assert Account.objects.get(pk=basil.pk).balance == 650.25
+
+
+@pytest.mark.django_db(transaction=True)
+def test_contract_stops_on_a_negative_2021_balance(migrate_accounts):
+    Account = migrate_accounts(LEGACY)
+    Account.objects.create(name='Overdrawn', balance=-5.0)
+
+    with pytest.raises(IntegrityError, match='account_balance_minor_non_negative'):
+        migrate_accounts(CONTRACT)
+
+    # The contract step rolled back as a whole; the float is still there.
+    Account = migrate_accounts(BACKFILL)
+    overdrawn = Account.objects.get()
+    assert (overdrawn.balance, overdrawn.balance_minor) == (-5.0, -500)
+    overdrawn.delete()
