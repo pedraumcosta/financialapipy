@@ -39,11 +39,7 @@ def get_post_accounts(request):
         return Response(serializer.data)
     # insert a new record for a account
     elif request.method == 'POST':
-        data = {
-            'name': request.data.get('name'),
-            'balance': float(request.data.get('balance')),
-        }
-        serializer = AccountSerializer(data=data)
+        serializer = AccountSerializer(data=request.data)
         if serializer.is_valid():
             serializer.save()
             return Response(serializer.data, status=status.HTTP_201_CREATED)

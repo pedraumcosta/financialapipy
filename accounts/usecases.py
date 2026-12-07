@@ -23,10 +23,10 @@ class TransferBalance:
         except Account.DoesNotExist:
             raise AccountNotFoundError('Account not found')
 
-        if from_account.balance - int(self.amount)/100 > 0:
+        if from_account.balance_minor - self.amount > 0:
             with transaction.atomic():
-                from_account.balance = from_account.balance - int(self.amount)/100
-                to_account.balance = to_account.balance + int(self.amount)/100
+                from_account.balance_minor = from_account.balance_minor - self.amount
+                to_account.balance_minor = to_account.balance_minor + self.amount
                 from_account.save()
                 to_account.save()
                 return True
