@@ -3,7 +3,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from accounts.models import Account
 from accounts.serializers import AccountSerializer
-from accounts.usecases import TransferBalance, AccountNotFoundError
+from accounts.usecases import AccountNotFound, transfer
 
 
 @api_view(['GET', 'DELETE', 'PUT'])
@@ -49,12 +49,7 @@ def get_post_accounts(request):
 @api_view(['GET'])
 def get_transfer(request, from_account, to_account, amount):
     try:
-        if request.method == 'GET':
-            use_case = TransferBalance(from_account_id=from_account, to_account_id=to_account, amount=amount)
-            if use_case.execute():
-                return Response(status=status.HTTP_201_CREATED)
-
-        return Response(status=status.HTTP_400_BAD_REQUEST)
-
-    except AccountNotFoundError:
+        transfer(from_account, to_account, amount)
+    except AccountNotFound:
         return Response(status=status.HTTP_404_NOT_FOUND)
+    return Response(status=status.HTTP_201_CREATED)
