@@ -1,5 +1,9 @@
-from django.core.validators import MinValueValidator
+from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
+
+validate_currency_code = RegexValidator(
+    r'^[A-Z]{3}\Z', 'Enter a three-letter currency code, such as USD.'
+)
 
 
 class AccountManager(models.Manager):
@@ -15,6 +19,8 @@ class Account(models.Model):
     """
     name = models.CharField(max_length=255)
     balance = models.FloatField(default=0, validators=[MinValueValidator(0)])
+    balance_minor = models.BigIntegerField(default=0, validators=[MinValueValidator(0)])
+    currency = models.CharField(max_length=3, default='USD', validators=[validate_currency_code])
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
