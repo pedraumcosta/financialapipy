@@ -12,16 +12,6 @@ from accounts.usecases import (
 pytestmark = pytest.mark.django_db
 
 
-@pytest.fixture
-def casper():
-    return Account.objects.create(name='Casper', balance_minor=100000)
-
-
-@pytest.fixture
-def basil():
-    return Account.objects.create(name='Basil', balance_minor=65025)
-
-
 def balances(*accounts):
     return [Account.objects.get(pk=account.pk).balance_minor for account in accounts]
 

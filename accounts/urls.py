@@ -14,8 +14,8 @@ urlpatterns = [
         name='get_post_accounts'
     ),
     path(
-        'api/v1/transfer/<int:from_account>/<int:to_account>/<int:amount>',
-        views.get_transfer,
-        name='get_transfer'
+        'api/v1/transfers',
+        views.post_transfer,
+        name='post_transfer'
     )
 ]
