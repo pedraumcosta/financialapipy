@@ -23,7 +23,7 @@ Each defect was checked by reading the source. Those marked **reproduced** were 
 - Milestone: M1.
 
 **2. A negative balance was refused only by the serializer.**
-- Where: `accounts/models.py:31`. `MinValueValidator(0)` runs when a serializer validates input and nowhere else.
+- Where: `accounts/models.py:31`. `MinValueValidator(0)` runs when a serializer or a form validates input, not when the ORM writes a row.
 - Why it matters: any other writer could store one. **Reproduced:** `Account.objects.create(balance=-5.0)` succeeds.
 - Replaced by: the check constraint `account_balance_minor_non_negative`. A test shows the database refusing a direct `update()`.
 - Milestone: M1.
@@ -46,7 +46,7 @@ Each defect was checked by reading the source. Those marked **reproduced** were 
 - Where: `accounts/usecases.py:33-43`. Two balances are overwritten and nothing else is written.
 - Why it matters: nothing can explain afterwards why a balance has its value, so there is no audit trail, no reconciliation and nothing to reverse.
 - Replaced by: a `Transfer` row (both accounts, amount, currency, time) written in the same transaction as the two balance updates. Its foreign keys are `PROTECT`, and the database checks that the amount is positive and that the two accounts differ.
-- Milestone: M1 for the record. It is a log of transfers and not a ledger; M2 replaces stored balances with double-entry journal entries.
+- Milestone: M1 for the record. It is a log of transfers and not a ledger; the double-entry ledger is M2.
 
 **6. A transfer from an account to itself created money.**
 - Where: `accounts/usecases.py:26-43`. `from_account` and `to_account` are two copies of the same row; the second save, balance plus amount, overwrites the first.
@@ -170,7 +170,7 @@ Each defect was checked by reading the source. Those marked **reproduced** were 
 
 ## 3. Concurrency: measured results
 
-The tests are in `accounts/tests/test_concurrency.py`; run them with `pytest accounts/tests/test_concurrency.py -v`. Each transfer runs in its own thread on its own database connection, against PostgreSQL 16.16 at its default isolation level, READ COMMITTED. The interleavings are forced: a barrier holds the 2021 transfers between their read and their write, and for `transfer()` the test waits until `pg_stat_activity` shows the expected number of sessions waiting for a lock. Nothing depends on sleeping or on threads happening to collide.
+The tests are in `accounts/tests/test_concurrency.py`; run them with `pytest accounts/tests/test_concurrency.py -v`. Each transfer runs in its own thread on its own database connection, against PostgreSQL 16.16 at its default isolation level, READ COMMITTED. The interleavings are forced: a barrier holds the 2021 transfers between their read and their write, and for `transfer()` the test waits until `pg_stat_activity` shows the expected number of sessions waiting for a lock. No test relies on a sleep being long enough or on threads happening to collide.
 
 The 2021 algorithm is run from `accounts/tests/legacy_transfer_2021.py`, a test-only port. It keeps the four properties listed under defect 3. It uses integer minor units because the float column no longer exists, and it takes a `pause` callable that the tests use to hold it between read and write.
 
@@ -193,19 +193,18 @@ What these tests do not cover: more than one application process, isolation leve
 
 ## 4. Upgrade breaks, Django 1.11 to 5.2
 
-These are the failures hit, in the order they appeared, running the 2021 code on Python 3.12 with Django 5.2.20. Each fix was checked against the Django 5.2 documentation and release notes.
+These are the problems hit, in the order they appeared, running the 2021 code on Python 3.12 with Django 5.2.20. Each fix was checked against the Django 5.2 documentation and release notes.
 
 1. **`ImproperlyConfigured: Error loading MySQLdb module. Did you install mysqlclient?`** The first failure is not about Django's version: the database driver was never listed anywhere. The engine is now `django.db.backends.postgresql` with psycopg 3. Django 5.2 supports PostgreSQL 14 and higher.
 2. **`ImportError: cannot import name 'url' from 'django.conf.urls'`** (`financial_services/urls.py:16`, `accounts/urls.py:1`). `django.conf.urls.url()` was removed in Django 4.0. The routes use `path()`. One behaviour changes with it: `<int:pk>` passes an `int` to the view where the regular expression passed a `str`.
 3. **`models.W042`: "Auto-created primary key used when not defining a primary key type"**. `DEFAULT_AUTO_FIELD` exists since Django 3.2. It is set to `BigAutoField`, which is what new Django projects use. Because the 2021 table has a 32-bit key, migration `0003` runs `ALTER TABLE "accounts_account" ALTER COLUMN "id" TYPE bigint`. That rewrites the table, which is fine at this size and would need planning on a large one.
 4. **`makemigrations --check` reported a pending change** ("Alter field balance on account"). This is defect 19 and not a version problem, but the upgrade is what surfaced it. It is recorded in the same migration `0003`.
 5. **`USE_L10N = True` does nothing.** The setting was deprecated in Django 4.0 and removed in 5.0. Django 5.2 raises no error or warning for the stale line; it is simply ignored. The line is removed.
-6. **The tests could not be collected.** `django_mock_queries` and pytest-mock were not installed, because nothing declared them. See defect 20.
-7. **`python manage.py test` is no longer the test command.** The suite runs with `pytest`, configured in `pytest.ini`.
+6. **`ModuleNotFoundError: No module named 'django_mock_queries'`** when pytest collects the 2021 `accounts/tests/test_models.py`. Nothing declared that package or pytest-mock. See defect 20.
 
 Checked and found not to need a change:
 
-- With the six changes above, the 2021 models, serializers, views and use case ran unmodified: the 18 ported tests passed on the first commit of this branch.
+- Once those were dealt with, the 2021 models, serializers, views and use case ran unmodified: the 18 tests ported from 2021 passed on the first commit of this branch.
 - `MIDDLEWARE` was already in the post-1.10 form. `USE_TZ = True` was already explicit (it became the default in 5.0).
 - `include('rest_framework.urls', namespace='rest_framework')` is still valid, because that module sets `app_name`.
 - `on_delete` became mandatory in Django 2.0; the 2021 models had no foreign key.
@@ -215,6 +214,7 @@ Choices made from the documentation and not from an error:
 
 - New constraints use `CheckConstraint(condition=...)`. The `check` argument is deprecated since Django 5.1.
 - The data migration is separate from the schema migrations. The documentation advises against combining `RunPython` with schema changes in one migration on PostgreSQL, where a migration is one transaction.
+- pytest-django is the only test runner. `python manage.py test` now reports "Found 0 test(s)", because the tests are plain functions and Django's runner collects only `unittest.TestCase` classes.
 - The concurrency tests use `django_db(transaction=True)`. Inside an ordinary test, which is wrapped in a transaction, `select_for_update()` does not behave as it does in production.
 
 Moving from MySQL to PostgreSQL changes the database under any existing data. No 2021 deployment is known to exist, and no data migration between the engines is provided.
