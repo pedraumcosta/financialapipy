@@ -2,7 +2,12 @@ import pytest
 from django.urls import reverse
 from rest_framework import status
 from accounts.models import Account, Transfer
-from accounts.serializers import AccountSerializer, TransferSerializer
+from accounts.serializers import (
+    AccountSerializer,
+    AccountUpdateSerializer,
+    TransferSerializer,
+)
+from accounts.usecases import transfer
 
 pytestmark = pytest.mark.django_db
 
@@ -19,7 +24,7 @@ def test_get_all_accounts(api_client, casper, basil):
 
     response = api_client.get(reverse('get_post_accounts'))
 
-    serializer = AccountSerializer(Account.objects.all(), many=True)
+    serializer = AccountSerializer(Account.objects.order_by('pk'), many=True)
     assert response.status_code == status.HTTP_200_OK
     assert response.data == serializer.data
 
@@ -37,6 +42,7 @@ def test_get_invalid_single_account(api_client, casper):
     response = api_client.get(account_url(casper.pk + 1))
 
     assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.data['code'] == 'account_not_found'
 
 
 # POST a new account
@@ -77,23 +83,78 @@ def test_create_invalid_account(api_client, payload):
 # PUT an existing account
 
 def test_valid_update_account(api_client, casper):
-    response = api_client.put(account_url(casper.pk), {'name': 'Casper', 'balance_minor': 20000})
+    response = api_client.put(account_url(casper.pk), {'name': 'Casper II'})
 
-    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['name'] == 'Casper II'
+    assert Account.objects.get(pk=casper.pk).name == 'Casper II'
+
+
+def test_update_cannot_change_the_balance_or_the_currency(api_client, casper):
+    response = api_client.put(
+        account_url(casper.pk),
+        {'name': 'Casper II', 'balance_minor': 99999999, 'currency': 'EUR'},
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['balance_minor'] == 100000
+    assert response.data['currency'] == 'USD'
+    casper.refresh_from_db()
+    assert (casper.name, casper.balance_minor, casper.currency) == ('Casper II', 100000, 'USD')
+
+
+def test_update_does_not_write_back_a_stale_balance(casper):
+    stale = Account.objects.get(pk=casper.pk)
+    # A transfer commits after this request read the account.
+    Account.objects.filter(pk=casper.pk).update(balance_minor=40000)
+
+    serializer = AccountUpdateSerializer(stale, data={'name': 'Casper II'})
+    serializer.is_valid(raise_exception=True)
+    serializer.save()
+
+    casper.refresh_from_db()
+    assert (casper.name, casper.balance_minor) == ('Casper II', 40000)
 
 
 def test_invalid_update_account(api_client, casper):
-    response = api_client.put(account_url(casper.pk), {'name': '', 'balance_minor': 40000})
+    response = api_client.put(account_url(casper.pk), {'name': ''})
 
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
+def test_update_unknown_account(api_client, casper):
+    response = api_client.put(account_url(casper.pk + 1), {'name': 'Nobody'})
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
 # DELETE an existing account
 
-def test_valid_delete_account(api_client, casper):
-    response = api_client.delete(account_url(casper.pk))
+def test_valid_delete_account(api_client):
+    empty = Account.objects.create(name='Empty')
+
+    response = api_client.delete(account_url(empty.pk))
 
     assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert not Account.objects.filter(pk=empty.pk).exists()
+
+
+def test_delete_is_refused_while_the_account_holds_money(api_client, casper):
+    response = api_client.delete(account_url(casper.pk))
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.data['code'] == 'account_not_empty'
+    assert Account.objects.filter(pk=casper.pk).exists()
+
+
+def test_delete_is_refused_for_an_account_with_transfers(api_client, casper, basil):
+    transfer(casper.pk, basil.pk, 100000)
+
+    response = api_client.delete(account_url(casper.pk))
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.data['code'] == 'account_has_transfers'
+    assert Account.objects.filter(pk=casper.pk).exists()
 
 
 def test_invalid_delete_account(api_client, casper):

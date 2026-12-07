@@ -1,5 +1,6 @@
 from accounts.models import Account, Transfer
 from django.db import transaction
+from django.db.models import ProtectedError
 
 
 class DomainError(Exception):
@@ -9,6 +10,9 @@ class DomainError(Exception):
 
 class AccountNotFound(DomainError):
     code = 'account_not_found'
+
+    def __init__(self, account_id):
+        super().__init__(f'Account {account_id} does not exist.')
 
 
 class InsufficientFunds(DomainError):
@@ -25,6 +29,14 @@ class SameAccount(DomainError):
 
 class CurrencyMismatch(DomainError):
     code = 'currency_mismatch'
+
+
+class AccountNotEmpty(DomainError):
+    code = 'account_not_empty'
+
+
+class AccountHasTransfers(DomainError):
+    code = 'account_has_transfers'
 
 
 def transfer(from_account_id, to_account_id, amount_minor):
@@ -49,7 +61,7 @@ def transfer(from_account_id, to_account_id, amount_minor):
             try:
                 accounts[account_id] = Account.objects.select_for_update().get(pk=account_id)
             except Account.DoesNotExist:
-                raise AccountNotFound(f'Account {account_id} does not exist.')
+                raise AccountNotFound(account_id)
         source = accounts[from_account_id]
         destination = accounts[to_account_id]
 
@@ -71,3 +83,22 @@ def transfer(from_account_id, to_account_id, amount_minor):
             amount_minor=amount_minor,
             currency=source.currency,
         )
+
+
+def delete_account(account_id):
+    """
+    Delete an account that holds no money and appears in no transfer.
+    """
+    with transaction.atomic():
+        # Locked so that a transfer cannot credit the account between the
+        # balance check and the delete.
+        try:
+            account = Account.objects.select_for_update().get(pk=account_id)
+        except Account.DoesNotExist:
+            raise AccountNotFound(account_id)
+        if account.balance_minor != 0:
+            raise AccountNotEmpty(f'Account {account_id} still holds a balance.')
+        try:
+            account.delete()
+        except ProtectedError:
+            raise AccountHasTransfers(f'Account {account_id} appears in transfers.')

@@ -8,6 +8,18 @@ class AccountSerializer(serializers.ModelSerializer):
         fields = ('id', 'name', 'balance_minor', 'currency', 'created_at', 'updated_at')
 
 
+class AccountUpdateSerializer(AccountSerializer):
+    class Meta(AccountSerializer.Meta):
+        read_only_fields = ('balance_minor', 'currency')
+
+    def update(self, instance, validated_data):
+        instance.name = validated_data['name']
+        # Not a full save(): that would write back the balance as it was when
+        # this request read the account, undoing any transfer made since.
+        instance.save(update_fields=['name', 'updated_at'])
+        return instance
+
+
 class TransferRequestSerializer(serializers.Serializer):
     # Plain integers, not related fields: only the use case reads the
     # accounts, and it does so under a lock.
