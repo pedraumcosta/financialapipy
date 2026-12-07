@@ -1,166 +1,115 @@
-import json
-from rest_framework import status
-from django.test import TestCase, Client
+import pytest
 from django.urls import reverse
+from rest_framework import status
 from accounts.models import Account, create_account
 from accounts.serializers import AccountSerializer
 
-
-# initialize the APIClient app
-client = Client()
+pytestmark = pytest.mark.django_db
 
 
-class GetAllAccountsTest(TestCase):
-    """ Test module for GET all accounts API """
-
-    def setUp(self):
-        create_account(name='Casper', balance=1000.0)
-        create_account(name='Basil', balance=650.25)
-        create_account(name='Watson', balance=700.0)
-        create_account(name='James', balance=250.0)
-
-    def test_get_all_accounts(self):
-        # get API response
-        response = client.get(reverse('get_post_accounts'))
-        # get data from db
-        accounts = Account.objects.all()
-        serializer = AccountSerializer(accounts, many=True)
-        self.assertEqual(response.data, serializer.data)
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
+@pytest.fixture
+def casper():
+    return create_account(name='Casper', balance=1000.0)
 
 
-class GetSingleAccountTest(TestCase):
-    """ Test module for GET single Account API """
-
-    def setUp(self):
-        self.casper = create_account(name='Casper', balance=1000.0)
-        create_account(name='Basil', balance=650.25)
-        create_account(name='Watson', balance=700.0)
-        create_account(name='James', balance=250.0)
-
-    def test_get_valid_single_account(self):
-        response = client.get(
-            reverse('get_delete_update_account', kwargs={'pk': self.casper.pk}))
-        account = Account.objects.get(pk=self.casper.pk)
-        serializer = AccountSerializer(account)
-        self.assertEqual(response.data, serializer.data)
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-
-    def test_get_invalid_single_account(self):
-        response = client.get(
-            reverse('get_delete_update_account', kwargs={'pk': 30}))
-        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+@pytest.fixture
+def basil():
+    return create_account(name='Basil', balance=650.25)
 
 
-class CreateNewAccountTest(TestCase):
-    """ Test module for inserting a new Account """
-
-    def setUp(self):
-        self.valid_payload = {
-            'name': 'Baptist',
-            'balance': 400.0
-        }
-        self.invalid_payload = {
-            'name': '',
-            'balance': 600.0
-        }
-        self.invalid_balance = {
-            'name': 'John',
-            'balance': -600.0
-        }
-
-    def test_create_valid_account(self):
-        response = client.post(
-            reverse('get_post_accounts'),
-            data=json.dumps(self.valid_payload),
-            content_type='application/json'
-        )
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-
-    def test_create_invalid_Account(self):
-        response = client.post(
-            reverse('get_post_accounts'),
-            data=json.dumps(self.invalid_payload),
-            content_type='application/json'
-        )
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-
-    def test_create_account_with_negative_balance(self):
-        response = client.post(
-            reverse('get_post_accounts'),
-            data=json.dumps(self.invalid_balance),
-            content_type='application/json'
-        )
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+def account_url(pk):
+    return reverse('get_delete_update_account', kwargs={'pk': pk})
 
 
-class UpdateSingleAccountTest(TestCase):
-    """ Test module for updating an existing account record """
+# GET all accounts
 
-    def setUp(self):
-        self.casper = create_account(name='Casper', balance=1000.0)
-        self.basil = create_account(name='Basil', balance=650.25)
-        self.valid_payload = {
-            'name': 'Casper',
-            'balance': 200.0
-        }
-        self.invalid_payload = {
-            'name': '',
-            'balance': 400.0,
-        }
+def test_get_all_accounts(api_client, casper, basil):
+    create_account(name='Watson', balance=700.0)
+    create_account(name='James', balance=250.0)
 
-    def test_valid_update_account(self):
-        response = client.put(
-            reverse('get_delete_update_account', kwargs={'pk': self.casper.pk}),
-            data=json.dumps(self.valid_payload),
-            content_type='application/json'
-        )
-        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+    response = api_client.get(reverse('get_post_accounts'))
 
-    def test_invalid_update_account(self):
-        response = client.put(
-            reverse('get_delete_update_account', kwargs={'pk': self.casper.pk}),
-            data=json.dumps(self.invalid_payload),
-            content_type='application/json')
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+    serializer = AccountSerializer(Account.objects.all(), many=True)
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data == serializer.data
 
 
-class DeleteSingleAccountTest(TestCase):
-    """ Test module for deleting an existing account record """
+# GET a single account
 
-    def setUp(self):
-        self.casper = create_account(name='Casper', balance=1000.0)
-        self.basil = create_account(name='Basil', balance=650.25)
+def test_get_valid_single_account(api_client, casper, basil):
+    response = api_client.get(account_url(casper.pk))
 
-    def test_valid_delete_account(self):
-        response = client.delete(
-            reverse('get_delete_update_account', kwargs={'pk': self.casper.pk}))
-        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
-
-    def test_invalid_delete_account(self):
-        response = client.delete(
-            reverse('get_delete_update_account', kwargs={'pk': 30}))
-        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data == AccountSerializer(casper).data
 
 
-class TransferTest(TestCase):
-    """ Test module for transfer balance between accounts"""
+def test_get_invalid_single_account(api_client, casper):
+    response = api_client.get(account_url(casper.pk + 1))
 
-    def setUp(self):
-        self.casper = create_account(name='Casper', balance=1000.0)
-        self.basil = create_account(name='Basil', balance=650.25)
+    assert response.status_code == status.HTTP_404_NOT_FOUND
 
-    def test_transfer(self):
-        response = client.get(
-            reverse('get_transfer', kwargs={'from_account': self.casper.pk, 'to_account': self.basil.pk, 'amount': '10000'}))
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
 
-        response = client.get(
-            reverse('get_delete_update_account', kwargs={'pk': self.casper.pk}))
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(900.0, response.data['balance'])
+# POST a new account
 
-        response = client.get(
-            reverse('get_delete_update_account', kwargs={'pk': self.basil.pk}))
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(750.25, response.data['balance'])
+def test_create_valid_account(api_client):
+    response = api_client.post(reverse('get_post_accounts'), {'name': 'Baptist', 'balance': 400.0})
+
+    assert response.status_code == status.HTTP_201_CREATED
+
+
+def test_create_invalid_account(api_client):
+    response = api_client.post(reverse('get_post_accounts'), {'name': '', 'balance': 600.0})
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+
+def test_create_account_with_negative_balance(api_client):
+    response = api_client.post(reverse('get_post_accounts'), {'name': 'John', 'balance': -600.0})
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+
+# PUT an existing account
+
+def test_valid_update_account(api_client, casper):
+    response = api_client.put(account_url(casper.pk), {'name': 'Casper', 'balance': 200.0})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+
+def test_invalid_update_account(api_client, casper):
+    response = api_client.put(account_url(casper.pk), {'name': '', 'balance': 400.0})
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+
+# DELETE an existing account
+
+def test_valid_delete_account(api_client, casper):
+    response = api_client.delete(account_url(casper.pk))
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+
+def test_invalid_delete_account(api_client, casper):
+    response = api_client.delete(account_url(casper.pk + 1))
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+# Transfer between accounts
+
+def test_transfer(api_client, casper, basil):
+    response = api_client.get(reverse(
+        'get_transfer',
+        kwargs={'from_account': casper.pk, 'to_account': basil.pk, 'amount': '10000'}
+    ))
+    assert response.status_code == status.HTTP_201_CREATED
+
+    response = api_client.get(account_url(casper.pk))
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['balance'] == 900.0
+
+    response = api_client.get(account_url(basil.pk))
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['balance'] == 750.25
