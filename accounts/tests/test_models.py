@@ -10,8 +10,8 @@ def test_account():
 
     casper = Account.objects.get(name='Casper')
     basil = Account.objects.get(name='Basil')
-    assert casper.get_balance() == 1000.0
-    assert basil.get_balance() == 650.25
+    assert casper.balance == 1000.0
+    assert basil.balance == 650.25
 
 
 def test_find_by_name_returns_the_matching_account():

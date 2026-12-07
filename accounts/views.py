@@ -1,4 +1,3 @@
-from django.db import transaction
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
@@ -10,7 +9,7 @@ from accounts.usecases import TransferBalance, AccountNotFoundError
 @api_view(['GET', 'DELETE', 'PUT'])
 def get_delete_update_account(request, pk):
     try:
-        account = Account.objects.find(pk)
+        account = Account.objects.get(pk=pk)
     except Account.DoesNotExist:
         return Response(status=status.HTTP_404_NOT_FOUND)
 

@@ -14,8 +14,8 @@ def test_regular_transfer():
     use_case = TransferBalance(from_account_id=casper.pk, to_account_id=basil.pk, amount=10000)
 
     assert use_case.execute() is True
-    assert Account.objects.get(name='Casper').get_balance() == 900
-    assert Account.objects.get(name='Basil').get_balance() == 750.25
+    assert Account.objects.get(name='Casper').balance == 900
+    assert Account.objects.get(name='Basil').balance == 750.25
 
 
 def test_transfer_with_invalid_from_account():

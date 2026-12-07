@@ -1,7 +1,7 @@
 import pytest
 from django.urls import reverse
 from rest_framework import status
-from accounts.models import Account, create_account
+from accounts.models import Account
 from accounts.serializers import AccountSerializer
 
 pytestmark = pytest.mark.django_db
@@ -9,12 +9,12 @@ pytestmark = pytest.mark.django_db
 
 @pytest.fixture
 def casper():
-    return create_account(name='Casper', balance=1000.0)
+    return Account.objects.create(name='Casper', balance=1000.0)
 
 
 @pytest.fixture
 def basil():
-    return create_account(name='Basil', balance=650.25)
+    return Account.objects.create(name='Basil', balance=650.25)
 
 
 def account_url(pk):
@@ -24,8 +24,8 @@ def account_url(pk):
 # GET all accounts
 
 def test_get_all_accounts(api_client, casper, basil):
-    create_account(name='Watson', balance=700.0)
-    create_account(name='James', balance=250.0)
+    Account.objects.create(name='Watson', balance=700.0)
+    Account.objects.create(name='James', balance=250.0)
 
     response = api_client.get(reverse('get_post_accounts'))
 
