@@ -1,6 +1,6 @@
 # 1. Money as integer minor units plus a currency code
 
-- Status: proposed. Implemented on `modernize/m1`; to be confirmed or changed by the owner on review.
+- Status: accepted (2026-12-07). Implemented on `modernize/m1`.
 - Date: 2026-12-04
 
 ## Context
