@@ -32,3 +32,26 @@ class Account(models.Model):
                 name='account_balance_minor_non_negative',
             ),
         ]
+
+
+class Transfer(models.Model):
+    """
+    The record of one transfer: who paid whom, how much and when.
+    """
+    from_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='outgoing_transfers')
+    to_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='incoming_transfers')
+    amount_minor = models.BigIntegerField()
+    currency = models.CharField(max_length=3)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount_minor__gt=0),
+                name='transfer_amount_minor_positive',
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(from_account=models.F('to_account')),
+                name='transfer_accounts_differ',
+            ),
+        ]

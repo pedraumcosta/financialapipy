@@ -1,7 +1,7 @@
 import pytest
 from django.db import IntegrityError, transaction
-from django.db.models import F
-from accounts.models import Account
+from django.db.models import F, ProtectedError
+from accounts.models import Account, Transfer
 
 pytestmark = pytest.mark.django_db
 
@@ -39,3 +39,34 @@ def test_database_refuses_a_negative_balance():
 
     account.refresh_from_db()
     assert account.balance_minor == 100
+
+
+@pytest.mark.parametrize('amount_minor', [0, -100])
+def test_database_refuses_a_transfer_that_is_not_positive(amount_minor):
+    casper = Account.objects.create(name='Casper')
+    basil = Account.objects.create(name='Basil')
+
+    with pytest.raises(IntegrityError, match='transfer_amount_minor_positive'):
+        Transfer.objects.create(
+            from_account=casper, to_account=basil, amount_minor=amount_minor, currency='USD'
+        )
+
+
+def test_database_refuses_a_transfer_to_the_same_account():
+    casper = Account.objects.create(name='Casper')
+
+    with pytest.raises(IntegrityError, match='transfer_accounts_differ'):
+        Transfer.objects.create(
+            from_account=casper, to_account=casper, amount_minor=100, currency='USD'
+        )
+
+
+def test_an_account_named_in_a_transfer_cannot_be_deleted():
+    casper = Account.objects.create(name='Casper')
+    basil = Account.objects.create(name='Basil')
+    Transfer.objects.create(from_account=casper, to_account=basil, amount_minor=100, currency='USD')
+
+    with pytest.raises(ProtectedError):
+        casper.delete()
+    with pytest.raises(ProtectedError):
+        basil.delete()
