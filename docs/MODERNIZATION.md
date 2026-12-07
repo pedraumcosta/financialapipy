@@ -1,0 +1,259 @@
+# Modernization notes
+
+This repository was written in 2021 as a prototype on Django 1.11 and MySQL. That code is kept at the tag `v2021-prototype`, and the history before it is not rewritten. Since December 2026 it is being rebuilt in milestones. This document covers milestone 1, on the branch `modernize/m1`.
+
+1. [Defects in the 2021 code](#1-defects-in-the-2021-code)
+2. [Milestone map](#2-milestone-map)
+3. [Concurrency: measured results](#3-concurrency-measured-results)
+4. [Upgrade breaks, Django 1.11 to 5.2](#4-upgrade-breaks-django-111-to-52)
+5. [Deliberately missing after milestone 1](#5-deliberately-missing-after-milestone-1)
+
+## 1. Defects in the 2021 code
+
+Every `file:line` below refers to the tag, so `git show v2021-prototype:accounts/usecases.py` shows the code in question.
+
+Each defect was checked by reading the source. Those marked **reproduced** were also observed by running the code. The first commit on this branch changes only the settings, the URL configuration, the test runner and one migration, so at that commit the 2021 models, serializers, views and use case run unchanged on Django 5.2 and PostgreSQL 16. They were exercised there with a throwaway script, which is not in the repository. Defect 3 is reproduced by a test that is in the repository (section 3).
+
+### Money
+
+**1. Money was a float, in two different units, with no currency.**
+- Where: `accounts/models.py:31` and `accounts/migrations/0002_account_balance.py:18` (`FloatField`); `accounts/usecases.py:31`, `:34` and `:38` (`int(self.amount)/100`); `accounts/views.py:45` (`float(request.data.get('balance'))`). Balances went in and out as floats in major units (`accounts/serializers.py:8`) while the transfer amount was an integer number of cents (`accounts/urls.py:17`, `README.md:42`).
+- Why it matters: a binary float cannot hold most decimal fractions, so balances drift and comparisons on them are approximate. **Reproduced:** an account holding 0.30 that transfers 0.10 is stored as 0.19999999999999998. An amount without a currency cannot be added to another safely.
+- Replaced by: `Account.balance_minor`, a `BigIntegerField` of minor units, and `Account.currency`. The API uses the same integers. The change is three migrations: `0004` adds the columns, `0005` converts the existing floats with `Decimal` and explicit rounding and can be reversed, `0006` adds the constraint and drops the float. The decision and its alternative are in [adr/0001-money-as-integer-minor-units.md](adr/0001-money-as-integer-minor-units.md).
+- Milestone: M1.
+
+**2. A negative balance was refused only by the serializer.**
+- Where: `accounts/models.py:31`. `MinValueValidator(0)` runs when a serializer validates input and nowhere else.
+- Why it matters: any other writer could store one. **Reproduced:** `Account.objects.create(balance=-5.0)` succeeds.
+- Replaced by: the check constraint `account_balance_minor_non_negative`. A test shows the database refusing a direct `update()`.
+- Milestone: M1.
+
+### Transfer
+
+**3. Check-then-act race: concurrent transfers created money or were lost.**
+- Where: `accounts/usecases.py:26-27` read both accounts with no lock and outside any transaction; `:31` checks the funds on those copies; `:32` opens `transaction.atomic()` around the writes only; `:41` and `:43` save each whole row from the copy read at the start (`:50-59`).
+- Why it matters: two requests can both pass the check on the same balance, and the later write overwrites the earlier one. **Reproduced** with a port of the algorithm: two transfers of 600 from a balance of 1,000 both succeed and the total goes from 1,000 to 1,600. Numbers are in section 3.
+- Replaced by: `accounts.usecases.transfer()`. One transaction covers everything. Both account rows are locked with `select_for_update()` before they are read, in primary-key order, and the checks run on the locked rows. Only the balance column is written back.
+- Milestone: M1.
+
+**4. The funds check was `> 0`, so an account could not send its whole balance.**
+- Where: `accounts/usecases.py:31`.
+- Why it matters: **reproduced:** transferring 100.00 from an account holding 100.00 raises "Not enough funds". An account could never be emptied.
+- Replaced by: a transfer is refused only when the balance is less than the amount.
+- Milestone: M1.
+
+**5. A transfer left no record.**
+- Where: `accounts/usecases.py:33-43`. Two balances are overwritten and nothing else is written.
+- Why it matters: nothing can explain afterwards why a balance has its value, so there is no audit trail, no reconciliation and nothing to reverse.
+- Replaced by: a `Transfer` row (both accounts, amount, currency, time) written in the same transaction as the two balance updates. Its foreign keys are `PROTECT`, and the database checks that the amount is positive and that the two accounts differ.
+- Milestone: M1 for the record. It is a log of transfers and not a ledger; M2 replaces stored balances with double-entry journal entries.
+
+**6. A transfer from an account to itself created money.**
+- Where: `accounts/usecases.py:26-43`. `from_account` and `to_account` are two copies of the same row; the second save, balance plus amount, overwrites the first.
+- Why it matters: **reproduced:** an account holding 100.00 that transfers 25.00 to itself ends with 125.00.
+- Replaced by: `transfer()` refuses it (`same_account`, HTTP 422), and the constraint `transfer_accounts_differ` backs that up.
+- Milestone: M1.
+
+**7. A transfer of zero was accepted.**
+- Where: `accounts/urls.py:17`. The pattern `[0-9]+` admits `0`, and nothing checks the amount afterwards.
+- Why it matters: **reproduced:** the request answers 201 and does nothing.
+- Replaced by: `transfer()` refuses any amount that is not a positive integer (`invalid_amount`, HTTP 422), and the constraint `transfer_amount_minor_positive` backs that up.
+- Milestone: M1.
+
+**8. The transfer was a state-changing `GET`.**
+- Where: `accounts/urls.py:16-20`, `accounts/views.py:54-60`.
+- Why it matters: `GET` is defined as safe. Crawlers, link prefetching, browser retries and caches may repeat it, and each repeat moved money. The amount and both accounts also end up in URLs, and so in logs and browser history.
+- Replaced by: `POST /api/v1/transfers` with a JSON body. The old route is removed.
+- Milestone: M1. A `POST` repeated by a client after a timeout still runs twice; idempotency keys are M3.
+
+**9. Insufficient funds was answered with HTTP 500, and success with an empty body.**
+- Where: `accounts/views.py:56-65` catches only `AccountNotFoundError`. The `BusinessException` raised at `accounts/usecases.py:47` is not caught. `accounts/views.py:60` returns 201 with no body. `accounts/views.py:62` and `accounts/usecases.py:48` are unreachable.
+- Why it matters: **reproduced:** the client gets a 500 for an ordinary business refusal and cannot tell it from a crash. On success it learns nothing about what was done.
+- Replaced by: typed errors mapped to statuses in the view, each with a `code` and a `detail`: 404 `account_not_found`; 409 `insufficient_funds`; 422 `invalid_amount`, `same_account`, `currency_mismatch`; 400 when the body cannot be read as a request. Success is 201 with the transfer.
+- Milestone: M1.
+
+### Accounts API
+
+**10. `PUT` could set any balance, and `DELETE` removed an account with its money.**
+- Where: `accounts/views.py:26-31` with `accounts/serializers.py:8` (balance writable); `accounts/views.py:22-24`.
+- Why it matters: **reproduced:** `PUT` changed a balance from 1.00 to 1,000,000.00, and `DELETE` removed an account holding 1,000.00. Either one bypasses every rule of the transfer.
+- Replaced by: `PUT` changes the name only and writes only that column, so it cannot write back a balance it read before a concurrent transfer. `DELETE` locks the row and is refused with 409 while the balance is not zero (`account_not_empty`) or the account appears in a transfer (`account_has_transfers`).
+- Milestone: M1. An opening balance can still be set on `POST`; see section 5.
+
+**11. `PUT` answered 204 with a body.**
+- Where: `accounts/views.py:30`.
+- Why it matters: a 204 response has no content by definition, so a client cannot rely on that body.
+- Replaced by: 200 with the account.
+- Milestone: M1.
+
+**12. `POST` crashed on a missing or non-numeric balance.**
+- Where: `accounts/views.py:45` calls `float()` on the raw value before any validation.
+- Why it matters: **reproduced:** a body without `balance`, or with `"abc"`, is an unhandled exception and a 500.
+- Replaced by: the body goes to the serializer, which answers 400. A missing `balance_minor` means zero.
+- Milestone: M1.
+
+**13. The API never returned an account's id.**
+- Where: `accounts/serializers.py:8`. The detail and transfer URLs take the primary key (`README.md:41`).
+- Why it matters: **reproduced:** a client that creates an account is not told the id it needs for every other call.
+- Replaced by: `id` is part of the account representation.
+- Milestone: M1.
+
+**14. The account list had no defined order.**
+- Where: `accounts/views.py:38`.
+- Why it matters: PostgreSQL returns rows in no particular order without `ORDER BY`, so the list can change between calls.
+- Replaced by: ordering by primary key.
+- Milestone: M1. Pagination is M4.
+
+### Configuration and security
+
+**15. Secrets and unsafe defaults were committed.**
+- Where: `financial_services/settings.py:23` (`SECRET_KEY`), `:26` (`DEBUG = True`), `:85-94` (MySQL as `root` with an empty password).
+- Why it matters: the key signs sessions and tokens, and anyone can read it. `DEBUG` shows settings and source in error pages.
+- Replaced by: `SECRET_KEY`, `DEBUG`, `ALLOWED_HOSTS` and the database settings are read from the environment with the standard library. `DEBUG` is off unless set. Without a secret key the application refuses to start unless `DEBUG` is on, and then it uses a key that `check --deploy` flags. `.env.example` documents the variables.
+- **The 2021 key is still in the git history and must be treated as burned.** The history is kept on purpose, so the key must never be used anywhere.
+- Milestone: M1.
+
+**16. No authentication.**
+- Where: `financial_services/settings.py:47` (`'DEFAULT_PERMISSION_CLASSES': []`).
+- Why it matters: anyone who can reach the API can create accounts and move money.
+- Replaced by: nothing yet.
+- Milestone: M4.
+
+### Platform and tests
+
+**17. Django 1.11, no dependency file, no CI.**
+- Where: `financial_services/settings.py:4` and `README.md:10-13` (Python 3.6, Django 1.11.0, Django Rest Framework 3.6.2, MySQL 5.6). There was no `requirements.txt` and no workflow.
+- Why it matters: extended support for Django 1.11 ended on 1 April 2020, a year before this code was written. Without pinned dependencies the project could not be installed the same way twice.
+- Replaced by: Python 3.12, Django 5.2.20 (LTS, supported until April 2028), Django REST Framework 3.18.3, psycopg 3.3.9 and PostgreSQL 16, pinned in `requirements.txt` and `requirements-dev.txt`; `docker-compose.yml`; `.github/workflows/ci.yml`.
+- Milestone: M1. Lint and type gates are M5.
+
+**18. APIs removed from Django, and Python 2 leftovers.**
+- Where: `accounts/urls.py:1` and `financial_services/urls.py:16` (`django.conf.urls.url`); `financial_services/settings.py:125` (`USE_L10N`); `manage.py:10-12` (a Python 2 fallback); `accounts/migrations/0001_initial.py:3` and `0002_account_balance.py:3` (`from __future__ import unicode_literals`).
+- Why it matters: the project does not start on a supported Django. Details are in section 4.
+- Replaced by: `path()` routes, the dead setting removed, the current `manage.py`. The two 2021 migrations are left byte for byte as they were; the import in them does nothing on Python 3.
+- Milestone: M1.
+
+**19. The model and its migrations had drifted apart.**
+- Where: `accounts/models.py:31` has a validator that `accounts/migrations/0002_account_balance.py:18` does not. `README.md:24` told users to run `makemigrations` as a build step, which would have generated a different local migration for each of them.
+- Why it matters: **reproduced:** `makemigrations --check` against the 2021 models reports "Alter field balance on account".
+- Replaced by: migration `0003` records the validator, and CI fails when models and migrations disagree.
+- Milestone: M1.
+
+**20. The tests needed tools that were not declared, and one of them never ran.**
+- Where: `accounts/tests/test_models.py:2` imports `django_mock_queries`; `:19-37` is a plain class that takes the `mocker` fixture of pytest-mock. `README.md:26` says to run `python manage.py test`.
+- Why it matters: Django's test runner collects only `unittest.TestCase` subclasses, so the documented command never ran that test. It also replaced the queryset with a mock, so it tested the mock library and not the query.
+- Replaced by: pytest-django as the only runner, and a database test for `find_by_name`. pytest-mock and `django_mock_queries` are not used.
+- Milestone: M1.
+
+### Code structure
+
+**21. Indirection that did nothing.**
+- Where: `accounts/models.py:37-47` (getters and setters around plain attributes); `:18-19` (`find()` around `get(pk=...)`); `:5-13` (a test helper in the models module, and `create_account_dict()`, which nothing calls); `accounts/usecases.py:50-59` (each account saved by building a dict, validating it with `AccountSerializer` and calling `serializer.save()`); `accounts/views.py:1` (unused import).
+- Why it matters: a serializer belongs at the HTTP boundary. Used for persistence inside the use case, it hid the fact that every save rewrote the whole row.
+- Replaced by: plain attribute access and `save(update_fields=...)`.
+- Milestone: M1.
+
+**22. README text left over from a Spring Boot version.**
+- Where: `README.md:96`.
+- Replaced by: the phrase is removed. The rest of the 2021 essay is unchanged and now sits under "2021 design notes".
+- Milestone: M1 for the phrase. The README is rewritten in M5.
+
+## 2. Milestone map
+
+| Milestone | Scope |
+|---|---|
+| **M1** (this branch) | Python 3.12, Django 5.2 LTS, PostgreSQL 16, settings from the environment, pytest-django, CI. Money as integer minor units with a currency. Atomic, locked, recorded transfer behind `POST /api/v1/transfers`. Balance writable only through a transfer. |
+| **M2** | Double-entry ledger: journal entries and lines, balanced-entry enforcement, immutable entries with reversal, opening-balance migration, trial balance. |
+| **M3** | Idempotency keys on posting endpoints, a deduplicating bank-transaction import, one Celery task run on commit. |
+| **M4** | DRF viewsets and routers, auth and permissions, pagination, transaction search. |
+| **M5** | Lint and type gates in CI, Dockerfile, README rewritten, further decision records. |
+
+## 3. Concurrency: measured results
+
+The tests are in `accounts/tests/test_concurrency.py`; run them with `pytest accounts/tests/test_concurrency.py -v`. Each transfer runs in its own thread on its own database connection, against PostgreSQL 16.16 at its default isolation level, READ COMMITTED. The interleavings are forced: a barrier holds the 2021 transfers between their read and their write, and for `transfer()` the test waits until `pg_stat_activity` shows the expected number of sessions waiting for a lock. Nothing depends on sleeping or on threads happening to collide.
+
+The 2021 algorithm is run from `accounts/tests/legacy_transfer_2021.py`, a test-only port. It keeps the four properties listed under defect 3. It uses integer minor units because the float column no longer exists, and it takes a `pause` callable that the tests use to hold it between read and write.
+
+Measured on 2026-12-04 (Python 3.12.3, psycopg 3.3.9, PostgreSQL in Docker). Amounts are minor units.
+
+| Scenario | 2021 algorithm | `transfer()` |
+|---|---|---|
+| Two transfers of 600 from an account holding 1,000, to two different accounts. The second starts while the first is between its read and its commit. | Both succeed. Balances 400, 600 and 600. The total goes from 1,000 to **1,600**. | The second waits for the row lock (PostgreSQL reports 1 session waiting; the committed balances are still 1,000, 0 and 0). After the first commits, the second is refused with `InsufficientFunds`. Balances 400, 600 and 0. Total **1,000**. One `Transfer` row. |
+| Twenty transfers of 100 from an account holding 1,000, to one other account. | With all twenty held until every one has read: **20** report success. Balances 900 and 100, so 19 of the 20 reported transfers did not happen. | Started together on a barrier: **10** succeed and **10** are refused with `InsufficientFunds`. Balances 0 and 1,000. Ten `Transfer` rows that sum to 1,000. No balance goes negative. |
+| A transfer of 300 from A to B and one of 200 from B to A, started while a third session holds the row of A, the lower primary key. | Not run. | Both wait for A (2 sessions waiting) and neither holds B: a `SELECT ... FOR UPDATE NOWAIT` on B succeeds. When A is released both complete. Balances 900 and 1,100. Two `Transfer` rows. No deadlock. |
+
+The module's five tests passed in 30 consecutive runs.
+
+The tests were also checked by breaking the code they protect:
+
+- With the two rows locked source-first, not in primary-key order, the third test fails: the B-to-A transfer holds B while it waits for A. In a run that then released A, PostgreSQL aborted one of the two transfers with `deadlock detected`.
+- Without `select_for_update()`, all 20 of the simultaneous transfers succeed instead of 10, and three of the five tests fail.
+
+What these tests do not cover: more than one application process, isolation levels other than READ COMMITTED, and a `DELETE` of an account racing a transfer into it. The last one is locked in the same way but has no concurrency test.
+
+## 4. Upgrade breaks, Django 1.11 to 5.2
+
+These are the failures hit, in the order they appeared, running the 2021 code on Python 3.12 with Django 5.2.20. Each fix was checked against the Django 5.2 documentation and release notes.
+
+1. **`ImproperlyConfigured: Error loading MySQLdb module. Did you install mysqlclient?`** The first failure is not about Django's version: the database driver was never listed anywhere. The engine is now `django.db.backends.postgresql` with psycopg 3. Django 5.2 supports PostgreSQL 14 and higher.
+2. **`ImportError: cannot import name 'url' from 'django.conf.urls'`** (`financial_services/urls.py:16`, `accounts/urls.py:1`). `django.conf.urls.url()` was removed in Django 4.0. The routes use `path()`. One behaviour changes with it: `<int:pk>` passes an `int` to the view where the regular expression passed a `str`.
+3. **`models.W042`: "Auto-created primary key used when not defining a primary key type"**. `DEFAULT_AUTO_FIELD` exists since Django 3.2. It is set to `BigAutoField`, which is what new Django projects use. Because the 2021 table has a 32-bit key, migration `0003` runs `ALTER TABLE "accounts_account" ALTER COLUMN "id" TYPE bigint`. That rewrites the table, which is fine at this size and would need planning on a large one.
+4. **`makemigrations --check` reported a pending change** ("Alter field balance on account"). This is defect 19 and not a version problem, but the upgrade is what surfaced it. It is recorded in the same migration `0003`.
+5. **`USE_L10N = True` does nothing.** The setting was deprecated in Django 4.0 and removed in 5.0. Django 5.2 raises no error or warning for the stale line; it is simply ignored. The line is removed.
+6. **The tests could not be collected.** `django_mock_queries` and pytest-mock were not installed, because nothing declared them. See defect 20.
+7. **`python manage.py test` is no longer the test command.** The suite runs with `pytest`, configured in `pytest.ini`.
+
+Checked and found not to need a change:
+
+- With the six changes above, the 2021 models, serializers, views and use case ran unmodified: the 18 ported tests passed on the first commit of this branch.
+- `MIDDLEWARE` was already in the post-1.10 form. `USE_TZ = True` was already explicit (it became the default in 5.0).
+- `include('rest_framework.urls', namespace='rest_framework')` is still valid, because that module sets `app_name`.
+- `on_delete` became mandatory in Django 2.0; the 2021 models had no foreign key.
+- `from __future__ import unicode_literals` in the two 2021 migrations does nothing on Python 3. Those files are left untouched.
+
+Choices made from the documentation and not from an error:
+
+- New constraints use `CheckConstraint(condition=...)`. The `check` argument is deprecated since Django 5.1.
+- The data migration is separate from the schema migrations. The documentation advises against combining `RunPython` with schema changes in one migration on PostgreSQL, where a migration is one transaction.
+- The concurrency tests use `django_db(transaction=True)`. Inside an ordinary test, which is wrapped in a transaction, `select_for_update()` does not behave as it does in production.
+
+Moving from MySQL to PostgreSQL changes the database under any existing data. No 2021 deployment is known to exist, and no data migration between the engines is provided.
+
+## 5. Deliberately missing after milestone 1
+
+Milestone 1 makes the existing feature set correct. It does not make the service fit to deploy.
+
+**Authentication and permissions (M4).** Every endpoint is open. Combined with the next item, anyone who can reach the API can create money.
+
+**A ledger (M2).** Balances are still a stored number that is updated in place. An opening balance set on `POST /api/v1/accounts/` creates money from nothing; it stays as a stopgap until opening-balance entries exist. `Transfer` rows are a log: nothing in the API changes or deletes them, but nothing in the database prevents it either, and there is no reversal.
+
+**Idempotency (M3).** A client that repeats `POST /api/v1/transfers` after a timeout gets a second transfer.
+
+**Reading transfers, pagination, search (M4).** There is no `GET` for transfers, and the account list is not paginated.
+
+**Closing an account.** An account that has ever appeared in a transfer cannot be deleted, and there is no "closed" state to give it instead. This belongs with the ledger.
+
+**Currencies.** Any three capital letters are accepted as a currency code. There is no list of valid codes, no exponent per currency and no conversion: a transfer between accounts in different currencies is refused. See the decision record.
+
+**Limits and timeouts.** A transfer that would push a balance past the `bigint` maximum fails with an unhandled database error, a 500; the transaction rolls back. There is no `lock_timeout`, so a transfer waits for as long as another session holds its row.
+
+**Tooling (M5).** No linter, formatter or type checker. No Dockerfile for the application. `requirements.txt` pins the direct dependencies only, with no lock file or hashes. The README is only partly updated.
+
+**Operations.** No logging configuration, no health endpoint, no production server or static file setup. The Django admin and the DRF login views are still mounted; no model is registered in the admin.
+
+**CI has not run.** The workflow was written where GitHub Actions cannot run. Its commands were run locally as written; the workflow itself is unverified until the branch is pushed.
+
+**`manage.py check --deploy`.** With `DEBUG` off, a 67-character random `SECRET_KEY` and `ALLOWED_HOSTS` set, four findings remain. All four are about HTTPS, which does not exist until there is a deployment; none is fixed in this milestone, and no milestone in the map claims them yet.
+
+- `security.W004`: `SECURE_HSTS_SECONDS` is not set.
+- `security.W008`: `SECURE_SSL_REDIRECT` is not `True`.
+- `security.W012`: `SESSION_COOKIE_SECURE` is not `True`.
+- `security.W016`: `CSRF_COOKIE_SECURE` is not `True`.
+
+With the values in `.env.example`, three more appear, as intended for a development configuration:
+
+- `security.W009`: the secret key is the `django-insecure-` fallback used when `DEBUG` is on and no key is set.
+- `security.W018`: `DEBUG` is `True`.
+- `security.W020`: `ALLOWED_HOSTS` is empty.
+
+With `DEBUG` off and no `SECRET_KEY`, the check does not run at all: the settings refuse to load.
