@@ -54,6 +54,8 @@ services:
         DB_PORT: "5432"
         CELERY_BROKER_URL: redis://redis:6379/0
         METRICS_TOKEN: ${METRICS_TOKEN:-}
+        # Raised for a load test: loadtest/loadtest.py is one user.
+        THROTTLE_USER: ${THROTTLE_USER:-600/min}
       DB_USER: financialapipy
       DB_PASSWORD: financialapipy
       APP_ROLE_PASSWORD: financialapipy_app

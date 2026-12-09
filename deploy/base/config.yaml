@@ -1,0 +1,17 @@
+# What is not secret. The same for the web, worker and beat processes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: financialapipy
+data:
+  ALLOWED_HOSTS: ledger.example.com
+  # The ingress terminates TLS and sets X-Forwarded-Proto and X-Forwarded-For.
+  TRUST_PROXY_HEADERS: "1"
+  DB_HOST: postgres.example.internal
+  DB_PORT: "5432"
+  DB_NAME: financialapipy
+  # The application's role: rows only. See accounts/management/commands/setup_app_role.py.
+  DB_USER: financialapipy_app
+  DB_LOCK_TIMEOUT_MS: "5000"
+  CELERY_BROKER_URL: redis://redis.example.internal:6379/0
+  WEB_CONCURRENCY: "3"

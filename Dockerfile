@@ -18,14 +18,15 @@ COPY financial_services financial_services
 COPY accounts accounts
 
 # The metrics directory has to exist before anything imports the application.
-RUN useradd --system --no-create-home app && mkdir -p /tmp/metrics && chown app /tmp/metrics
+# A numeric id: Kubernetes can only check `runAsNonRoot` against a number.
+RUN useradd --system --no-create-home --uid 10001 app && mkdir -p /tmp/metrics && chown app /tmp/metrics
 
 # The static files of the admin and the browsable API, hashed and compressed.
 # The key is used for this command only and is not kept in the image.
 RUN SECRET_KEY=only-for-collectstatic python manage.py collectstatic --noinput \
     && rm -f /tmp/metrics/*
 
-USER app
+USER 10001
 
 EXPOSE 8000
 

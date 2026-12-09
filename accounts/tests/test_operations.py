@@ -83,7 +83,7 @@ def test_the_metrics_endpoint_needs_its_token(client, settings, casper):
         'http_request_duration_seconds',
         'ledger_entries_posted_total',
         'ledger_refusals_total',
-        'db_lock_timeouts_total',
+        'db_retryable_errors_total',
         'task_failures_total',
         'http_throttled_total',
     ):

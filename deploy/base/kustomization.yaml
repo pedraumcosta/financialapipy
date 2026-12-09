@@ -1,0 +1,31 @@
+# The service on Kubernetes. PostgreSQL and Redis are not here: they are
+# expected to be managed services (or anything else that speaks their
+# protocols), reached through the addresses in config.yaml and the
+# credentials in the Secret described by secret.example.yaml.
+#
+#     kubectl kustomize deploy/base        # render, to read or to validate
+#
+# Nothing in this repository applies these; docs/RELEASE.md says how a
+# release would.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: financialapipy
+resources:
+  - namespace.yaml
+  - config.yaml
+  - migrate-job.yaml
+  - web.yaml
+  - worker.yaml
+  - beat.yaml
+  - ingress.yaml
+images:
+  # The release pipeline replaces the tag with the digest it built.
+  - name: financialapipy
+    newName: ghcr.io/pedraumcosta/financialapipy
+    newTag: latest
+labels:
+  # On every object, and not added to selectors: a selector is fixed once a
+  # workload exists.
+  - pairs:
+      app.kubernetes.io/part-of: financialapipy
+    includeSelectors: false

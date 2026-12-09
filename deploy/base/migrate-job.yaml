@@ -1,0 +1,59 @@
+# Runs once per release, before the new web and worker pods: migrates as the
+# owner of the tables, then gives the application's role its privileges.
+# A Job's pod template cannot be changed, so a release deletes the old Job
+# and creates this one (docs/RELEASE.md).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  labels:
+    app.kubernetes.io/name: migrate
+spec:
+  backoffLimit: 0          # a failed migration is looked at, not retried blindly
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: financialapipy
+          command:
+            - sh
+            - -c
+            - >
+              python manage.py migrate &&
+              python manage.py setup_app_role financialapipy_app --create-with-password-from APP_ROLE_PASSWORD
+          envFrom:
+            - configMapRef:
+                name: financialapipy
+          env:
+            - name: SECRET_KEY
+              valueFrom: {secretKeyRef: {name: financialapipy, key: SECRET_KEY}}
+            # Overrides the application's role from the ConfigMap: migrations run as the owner.
+            - name: DB_USER
+              valueFrom: {secretKeyRef: {name: financialapipy, key: DB_OWNER_USER}}
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: financialapipy, key: DB_OWNER_PASSWORD}}
+            - name: APP_ROLE_PASSWORD
+              valueFrom: {secretKeyRef: {name: financialapipy, key: DB_PASSWORD}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
