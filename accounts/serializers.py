@@ -3,6 +3,7 @@ from rest_framework import serializers
 from accounts.models import (
     Account,
     AccountingPeriod,
+    BankMatch,
     BankTransaction,
     DraftEntry,
     DraftLine,
@@ -83,6 +84,9 @@ class TrialBalanceSerializer(serializers.Serializer):
 
 
 class BankLineSerializer(serializers.ModelSerializer):
+    # Optional: a feed that has no ids gets them from the content of its lines.
+    external_id = serializers.CharField(max_length=255, required=False, allow_blank=True)
+
     class Meta:
         model = BankTransaction
         fields = ('external_id', 'posted_on', 'amount_minor', 'description')
@@ -107,13 +111,23 @@ class BankTransactionSerializer(serializers.ModelSerializer):
             'posted_on',
             'amount_minor',
             'description',
-            'matched_entry',
+            'generated_id',
+            'corrected_at',
+            'state',
+            'match',
             'created_at',
         )
 
+    # From the annotations of accounts.bank.with_match.
+    state = serializers.SerializerMethodField()
+    match = serializers.IntegerField(source='match_id', allow_null=True, read_only=True)
+
+    def get_state(self, line) -> str:
+        return line.match_status or 'unmatched'
+
 
 class BankTransactionQuerySerializer(serializers.Serializer):
-    matched = serializers.BooleanField(required=False, allow_null=True, default=None)
+    state = serializers.ChoiceField(choices=['unmatched', 'suggested', 'confirmed'], required=False)
 
 
 class JournalLineSerializer(serializers.ModelSerializer):
@@ -187,6 +201,7 @@ class EntrySearchSerializer(serializers.Serializer):
 class BankImportResultSerializer(serializers.Serializer):
     received = serializers.IntegerField()
     imported = serializers.IntegerField()
+    corrected = serializers.IntegerField()
     duplicates = serializers.IntegerField()
 
 
@@ -252,3 +267,57 @@ class DecisionNoteSerializer(serializers.Serializer):
 class AccountAccessSerializer(serializers.Serializer):
     restricted = serializers.BooleanField()
     users = serializers.ListField(child=serializers.IntegerField(), allow_empty=True, max_length=1000)
+
+
+class BankMatchSerializer(serializers.ModelSerializer):
+    bank_transactions = serializers.SerializerMethodField()
+    entries = serializers.SerializerMethodField()
+
+    class Meta:
+        model = BankMatch
+        fields = (
+            'id',
+            'bank_account',
+            'status',
+            'rule',
+            'bank_transactions',
+            'entries',
+            'note',
+            'created_at',
+            'created_by',
+            'decided_by',
+            'decided_at',
+        )
+        read_only_fields = fields
+
+    def get_bank_transactions(self, match) -> list[int]:
+        return sorted(item.bank_transaction_id for item in match.items.all() if item.bank_transaction_id)
+
+    def get_entries(self, match) -> list[int]:
+        return sorted(item.entry_id for item in match.items.all() if item.entry_id)
+
+
+class BankMatchQuerySerializer(serializers.Serializer):
+    account = serializers.IntegerField(required=False)
+    status = serializers.ChoiceField(choices=BankMatch.Status.choices, required=False)
+
+
+class ManualMatchSerializer(serializers.Serializer):
+    account = serializers.IntegerField()
+    bank_transactions = serializers.ListField(child=serializers.IntegerField(), allow_empty=False, max_length=200)
+    entries = serializers.ListField(child=serializers.IntegerField(), allow_empty=False, max_length=200)
+
+
+class PostFromBankLineSerializer(serializers.Serializer):
+    account = serializers.IntegerField(help_text='The account on the other side of the entry.')
+    memo = serializers.CharField(max_length=2000, required=False)
+    entry_date = serializers.DateField(required=False)
+
+
+class PostedFromBankLineSerializer(serializers.Serializer):
+    entry = JournalEntrySerializer()
+    match = BankMatchSerializer()
+
+
+class SuggestedSerializer(serializers.Serializer):
+    suggested = serializers.IntegerField()

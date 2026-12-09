@@ -14,7 +14,7 @@ from rest_framework.test import APIClient
 
 from accounts import ledger
 from accounts.ledger import credit, debit
-from accounts.models import Account, BankTransaction, JournalEntry
+from accounts.models import Account, JournalEntry
 from accounts.search import search_entries
 from accounts.tests.conftest import client_for, make_user
 from accounts.usecases import open_account, transfer
@@ -415,35 +415,6 @@ def test_search_uses_the_index(journal):
     assert 'Bitmap Index Scan on journal_entry_memo_trgm' in plan, plan
 
 
-# Bank lines
-
-
-def test_bank_lines_can_be_listed_and_filtered_by_match(api_client, casper, basil):
-    entry = transfer(casper.pk, basil.pk, 500).entry
-    matched = BankTransaction.objects.create(
-        bank_account=casper,
-        external_id='a',
-        posted_on=TODAY,
-        amount_minor=-500,
-        matched_entry=entry,
-    )
-    unmatched = BankTransaction.objects.create(
-        bank_account=casper,
-        external_id='b',
-        posted_on=TODAY,
-        amount_minor=-7,
-    )
-    BankTransaction.objects.create(bank_account=basil, external_id='a', posted_on=TODAY, amount_minor=500)
-    url = reverse('account-bank-transactions', kwargs={'pk': casper.pk})
-
-    assert ids(api_client.get(url)) == [unmatched.pk, matched.pk]
-    assert ids(api_client.get(url, {'matched': 'true'})) == [matched.pk]
-    assert ids(api_client.get(url, {'matched': 'false'})) == [unmatched.pk]
-    assert api_client.get(url).data['results'][1]['matched_entry'] == entry.pk
-    missing = api_client.get(reverse('account-bank-transactions', kwargs={'pk': 2**40}))
-    assert missing.status_code == 404
-
-
 # Limits
 
 MAX_MINOR = 2**63 - 1
@@ -606,6 +577,12 @@ def test_openapi_schema_is_generated(api_client, anonymous_client):
         '/api/v1/drafts/{id}/approve',
         '/api/v1/drafts/{id}/reject',
         '/api/v1/drafts/{id}/withdraw',
+        '/api/v1/accounts/{id}/bank-transactions/{line_id}/post',
+        '/api/v1/accounts/{id}/suggest-matches',
+        '/api/v1/bank-matches',
+        '/api/v1/bank-matches/{id}',
+        '/api/v1/bank-matches/{id}/confirm',
+        '/api/v1/bank-matches/{id}/reject',
     }
     post_entry = schema['paths']['/api/v1/entries']['post']
     assert 'Idempotency-Key' in [parameter['name'] for parameter in post_entry['parameters']]

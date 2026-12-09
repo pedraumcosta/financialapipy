@@ -128,3 +128,29 @@ class NotThePreparer(DomainError):
 
 class AccountForbidden(DomainError):
     code = 'account_forbidden'
+
+
+class BankLineNotFound(DomainError):
+    code = 'bank_line_not_found'
+
+    def __init__(self, line_id):
+        super().__init__(f'Bank line {line_id} does not exist on this account.')
+
+
+class MatchNotFound(DomainError):
+    code = 'match_not_found'
+
+    def __init__(self, match_id):
+        super().__init__(f'Match {match_id} does not exist.')
+
+
+class MatchConflict(DomainError):
+    code = 'match_conflict'
+
+
+class MatchAlreadyDecided(DomainError):
+    code = 'match_already_decided'
+
+
+class MatchDoesNotBalance(DomainError):
+    code = 'match_does_not_balance'

@@ -19,6 +19,11 @@ ERROR_STATUS = {
     errors.EntryNotFound: status.HTTP_404_NOT_FOUND,
     errors.PeriodNotFound: status.HTTP_404_NOT_FOUND,
     errors.DraftNotFound: status.HTTP_404_NOT_FOUND,
+    errors.BankLineNotFound: status.HTTP_404_NOT_FOUND,
+    errors.MatchNotFound: status.HTTP_404_NOT_FOUND,
+    errors.MatchConflict: status.HTTP_409_CONFLICT,
+    errors.MatchAlreadyDecided: status.HTTP_409_CONFLICT,
+    errors.MatchDoesNotBalance: status.HTTP_422_UNPROCESSABLE_ENTITY,
     errors.DraftAlreadyDecided: status.HTTP_409_CONFLICT,
     # Understood, and refused because of who is asking.
     errors.SelfApproval: status.HTTP_403_FORBIDDEN,
