@@ -11,6 +11,8 @@ from accounts.usecases import (
 
 pytestmark = pytest.mark.django_db
 
+UNKNOWN = 2 ** 40  # an id no account has
+
 
 def balances(*accounts):
     return [Account.objects.get(pk=account.pk).balance_minor for account in accounts]
@@ -42,15 +44,15 @@ def test_transfer_refuses_more_than_the_balance(casper, basil):
 
 
 def test_transfer_refuses_an_unknown_source(basil):
-    with pytest.raises(AccountNotFound, match=f'Account {basil.pk + 1} does not exist'):
-        transfer(basil.pk + 1, basil.pk, 10000)
+    with pytest.raises(AccountNotFound, match=f'Account {UNKNOWN} does not exist'):
+        transfer(UNKNOWN, basil.pk, 10000)
 
     assert balances(basil) == [65025]
 
 
 def test_transfer_refuses_an_unknown_destination(basil):
-    with pytest.raises(AccountNotFound, match=f'Account {basil.pk + 1} does not exist'):
-        transfer(basil.pk, basil.pk + 1, 10000)
+    with pytest.raises(AccountNotFound, match=f'Account {UNKNOWN} does not exist'):
+        transfer(basil.pk, UNKNOWN, 10000)
 
     assert balances(basil) == [65025]
 

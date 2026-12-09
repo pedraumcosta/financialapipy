@@ -1,0 +1,57 @@
+class DomainError(Exception):
+    """A business rule refused the request. `code` names the rule for API clients."""
+    code = 'domain_error'
+
+
+class AccountNotFound(DomainError):
+    code = 'account_not_found'
+
+    def __init__(self, account_id):
+        super().__init__(f'Account {account_id} does not exist.')
+
+
+class EntryNotFound(DomainError):
+    code = 'entry_not_found'
+
+    def __init__(self, entry_id):
+        super().__init__(f'Journal entry {entry_id} does not exist.')
+
+
+class InsufficientFunds(DomainError):
+    code = 'insufficient_funds'
+
+
+class InvalidAmount(DomainError):
+    code = 'invalid_amount'
+
+
+class SameAccount(DomainError):
+    code = 'same_account'
+
+
+class CurrencyMismatch(DomainError):
+    code = 'currency_mismatch'
+
+
+class NotAnAssetAccount(DomainError):
+    code = 'not_an_asset_account'
+
+
+class AccountNotEmpty(DomainError):
+    code = 'account_not_empty'
+
+
+class AccountHasHistory(DomainError):
+    code = 'account_has_history'
+
+
+class InvalidEntry(DomainError):
+    code = 'invalid_entry'
+
+
+class UnbalancedEntry(DomainError):
+    code = 'unbalanced_entry'
+
+
+class EntryAlreadyReversed(DomainError):
+    code = 'entry_already_reversed'

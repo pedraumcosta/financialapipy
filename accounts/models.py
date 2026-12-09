@@ -1,9 +1,22 @@
 from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
+from django.db.models import F, Func, Q
 
 validate_currency_code = RegexValidator(
     r'^[A-Z]{3}\Z', 'Enter a three-letter currency code, such as USD.'
 )
+
+
+class AccountType(models.TextChoices):
+    ASSET = 'asset'
+    LIABILITY = 'liability'
+    EQUITY = 'equity'
+    REVENUE = 'revenue'
+    EXPENSE = 'expense'
+
+
+# A debit raises the balance of these account types; a credit raises the rest.
+DEBIT_NORMAL = frozenset({AccountType.ASSET, AccountType.EXPENSE})
 
 
 class AccountManager(models.Manager):
@@ -14,10 +27,18 @@ class AccountManager(models.Manager):
 
 class Account(models.Model):
     """
-    Account Model
-    Defines the attributes of an account
+    One account in the chart of accounts.
+
+    balance_minor is a cache: the truth is the account's journal lines, and
+    only accounts.ledger changes this column, in the transaction that inserts
+    the lines. It is stated on the account's normal side: debits less credits
+    for an asset or an expense, credits less debits for the rest. Only an
+    equity account may go below zero (a deficit).
     """
+    # Optional. PostgreSQL's UNIQUE allows any number of NULLs.
+    code = models.CharField(max_length=32, unique=True, null=True, blank=True)
     name = models.CharField(max_length=255)
+    type = models.CharField(max_length=9, choices=AccountType.choices, default=AccountType.ASSET)
     balance_minor = models.BigIntegerField(default=0, validators=[MinValueValidator(0)])
     currency = models.CharField(max_length=3, default='USD', validators=[validate_currency_code])
     created_at = models.DateTimeField(auto_now_add=True)
@@ -28,30 +49,104 @@ class Account(models.Model):
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(balance_minor__gte=0),
+                condition=Q(balance_minor__gte=0) | Q(type=AccountType.EQUITY),
                 name='account_balance_minor_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=Q(type__in=AccountType.values),
+                name='account_type_known',
+            ),
+        ]
+
+    @property
+    def is_debit_normal(self):
+        return self.type in DEBIT_NORMAL
+
+    @property
+    def may_go_negative(self):
+        return self.type == AccountType.EQUITY
+
+
+class JournalEntry(models.Model):
+    """
+    One posted, balanced set of journal lines. Rows are never updated or
+    deleted (a trigger refuses both); a mistake is corrected by posting
+    another entry that reverses this one.
+    """
+    entry_date = models.DateField()
+    posted_at = models.DateTimeField(auto_now_add=True)
+    memo = models.TextField()
+    # One-to-one, so the database lets an entry be reversed at most once.
+    reverses = models.OneToOneField(
+        'self', null=True, blank=True, on_delete=models.PROTECT, related_name='reversed_by',
+    )
+    # The transaction that posted the entry. A trigger lets lines be inserted
+    # only by that transaction, which closes the entry when it commits.
+    posted_txid = models.BigIntegerField(
+        db_default=Func(function='txid_current', output_field=models.BigIntegerField()),
+        editable=False,
+    )
+
+    class Meta:
+        db_table = 'journal_entry'
+        constraints = [
+            models.CheckConstraint(
+                condition=~Q(reverses=F('id')),
+                name='journal_entry_does_not_reverse_itself',
+            ),
+        ]
+
+
+class JournalLine(models.Model):
+    """
+    One side of an entry on one account: a debit or a credit, never both.
+    """
+    entry = models.ForeignKey(JournalEntry, on_delete=models.PROTECT, related_name='lines')
+    account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='lines')
+    debit_minor = models.BigIntegerField(default=0)
+    credit_minor = models.BigIntegerField(default=0)
+    currency = models.CharField(max_length=3)
+
+    class Meta:
+        db_table = 'journal_line'
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(debit_minor__gte=0) & Q(credit_minor__gte=0),
+                name='journal_line_amounts_non_negative',
+            ),
+            # A CHECK sees one row. That an entry's debits equal its credits
+            # is a rule about a group of rows; a constraint trigger holds it.
+            models.CheckConstraint(
+                condition=Q(debit_minor__gt=0, credit_minor=0) | Q(debit_minor=0, credit_minor__gt=0),
+                name='journal_line_has_exactly_one_side',
             ),
         ]
 
 
 class Transfer(models.Model):
     """
-    The record of one transfer: who paid whom, how much and when.
+    The business record of one transfer: who paid whom, how much and when.
+    The money itself moves in the journal entry it owns.
     """
     from_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='outgoing_transfers')
     to_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='incoming_transfers')
     amount_minor = models.BigIntegerField()
     currency = models.CharField(max_length=3)
     created_at = models.DateTimeField(auto_now_add=True)
+    # NULL only on transfers made before the ledger existed; their effect is
+    # inside the opening-balance entries.
+    entry = models.OneToOneField(
+        JournalEntry, null=True, blank=True, on_delete=models.PROTECT, related_name='transfer',
+    )
 
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(amount_minor__gt=0),
+                condition=Q(amount_minor__gt=0),
                 name='transfer_amount_minor_positive',
             ),
             models.CheckConstraint(
-                condition=~models.Q(from_account=models.F('to_account')),
+                condition=~Q(from_account=F('to_account')),
                 name='transfer_accounts_differ',
             ),
         ]

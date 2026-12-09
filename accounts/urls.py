@@ -17,5 +17,10 @@ urlpatterns = [
         'api/v1/transfers',
         views.post_transfer,
         name='post_transfer'
-    )
+    ),
+    path(
+        'api/v1/trial-balance',
+        views.get_trial_balance,
+        name='get_trial_balance'
+    ),
 ]
