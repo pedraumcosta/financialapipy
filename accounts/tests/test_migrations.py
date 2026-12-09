@@ -127,7 +127,12 @@ def test_opening_balance_migration_preserves_every_balance(migrate_accounts):
     assert JournalEntry.objects.count() == 3
     assert set(JournalEntry.objects.values_list('memo', flat=True)) == {'Opening balance'}
     equity = Account.objects.filter(type='equity').order_by('code')
-    assert list(equity.values_list('code', 'balance_minor')) == [('OPENING-EUR', 5000), ('OPENING-USD', 165025)]
+    assert [(account.code, ledger.balance_of(account)) for account in equity] == [
+        ('OPENING-EUR', 5000),
+        ('OPENING-USD', 165025),
+    ]
+    # Neither keeps the number on its row any more.
+    assert set(equity.values_list('balance_derived', 'balance_minor')) == {(True, 0)}
 
 
 @pytest.mark.django_db(transaction=True)

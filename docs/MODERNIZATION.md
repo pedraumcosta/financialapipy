@@ -18,6 +18,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 14. [Milestone 10: receivables and payables](#14-milestone-10-receivables-and-payables)
 15. [Milestone 11, part one: entities](#15-milestone-11-part-one-entities)
 16. [Milestone 11, part two: currencies](#16-milestone-11-part-two-currencies)
+17. [Milestone 12: hardening the database](#17-milestone-12-hardening-the-database)
 
 ## 1. Defects in the 2021 code
 
@@ -688,3 +689,31 @@ Tests: 327, up from 300.
 - **Consolidation is the minimum**: no minority interests, no elimination of intercompany revenue and expense, and it reads every line up to the date.
 - **Drafts and intercompany transfers** are single-currency.
 - **Lines posted in a foreign currency before this milestone** count at one to one until revalued.
+
+## 17. Milestone 12: hardening the database
+
+Branch `modernize/m12-hardening`. The decisions are in [adr/0010-hardening-the-database.md](adr/0010-hardening-the-database.md).
+
+### What changed
+
+- **A database role for the application** (`manage.py setup_app_role`): rows only, no `TRUNCATE`, no `UPDATE` or `DELETE` on the append-only tables, and no ownership, so it cannot alter a table or drop a trigger. The Compose profile migrates as the owner and runs web and worker as the role. This closes "the application connects as the owner of its tables" (sections 6 and 9).
+- **Accounts that keep no balance on their row** (`balance_derived`): no row lock and no write per posting. The opening-balance accounts use it, which closes "one hot row" in section 6.
+- **Overdraft limits** per account, in the service and in a `CHECK` constraint. This closes "overdraft policy is fixed" in section 6.
+- **Non-blocking migrations from here on**: an `AddConstraintNotValid` operation, and `manage.py check_migrations` in CI.
+- **Search** by account name or code and by the description of a matched bank line.
+
+### Measured
+
+- **The amount filter** (section 8 said it scans): on 300,000 entries, 17.25 ms for an amount 300 entries have, 7.40 ms for one 660 have, 0.04 ms for one all have. With partial indexes on both amount columns: 5.79, 9.06 and 0.05 ms. Not added.
+- **Concurrent account openings**: the second no longer waits for the first (a test with a 300 ms lock timeout). Throughput on a busy machine: 223 accounts a second before, 225 and 318 after. Inconclusive; no speed-up is claimed.
+- **The application role**: eleven statements refused for lack of privilege, among them `TRUNCATE`, `UPDATE journal_line`, `DROP TRIGGER`, `ALTER TABLE ... DISABLE TRIGGER ALL` and `DROP TABLE`. Under Compose, the web process reported `current_user` as the role and its `TRUNCATE` was refused.
+
+Tests: 350, up from 327.
+
+### Deliberately missing after milestone 12
+
+- **The earlier blocking migrations are not rewritten** (section 9 says what each would be).
+- **Unique constraints on existing tables** have no non-blocking operation here; the check flags them and says what to do by hand.
+- **The control accounts** for receivables and payables still take a row lock per posting.
+- **No ranking in search.**
+- **The owner's credentials** are as powerful as before. Who holds them is outside this repository.

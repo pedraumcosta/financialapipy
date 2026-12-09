@@ -32,20 +32,30 @@ services:
   # It listens on plain HTTP and expects a TLS-terminating proxy in front
   # that sets X-Forwarded-Proto. Without one, every path except /healthz
   # answers with a redirect to https.
+  # Runs as the owner of the tables: migrates, then gives the application's
+  # role its privileges. The web and worker processes below connect as that
+  # role, which can read and write rows and cannot truncate, change a table
+  # or drop a trigger.
   migrate:
     profiles: [app]
     build: .
-    command: python manage.py migrate
-    environment: &app-environment
-      SECRET_KEY: ${SECRET_KEY:-}
-      ALLOWED_HOSTS: localhost,127.0.0.1
-      TRUST_PROXY_HEADERS: "1"
-      DB_NAME: financialapipy
+    command: >
+      sh -c "python manage.py migrate &&
+             python manage.py setup_app_role financialapipy_app --create-with-password-from APP_ROLE_PASSWORD"
+    environment:
+      <<: &app-environment
+        SECRET_KEY: ${SECRET_KEY:-}
+        ALLOWED_HOSTS: localhost,127.0.0.1
+        TRUST_PROXY_HEADERS: "1"
+        DB_NAME: financialapipy
+        DB_USER: financialapipy_app
+        DB_PASSWORD: financialapipy_app
+        DB_HOST: db
+        DB_PORT: "5432"
+        CELERY_BROKER_URL: redis://redis:6379/0
       DB_USER: financialapipy
       DB_PASSWORD: financialapipy
-      DB_HOST: db
-      DB_PORT: "5432"
-      CELERY_BROKER_URL: redis://redis:6379/0
+      APP_ROLE_PASSWORD: financialapipy_app
     depends_on:
       db:
         condition: service_healthy

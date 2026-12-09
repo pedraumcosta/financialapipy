@@ -443,11 +443,17 @@ def test_a_balance_no_bigint_can_hold_is_refused_by_name(api_client):
     first = api_client.post(reverse('account-list'), {'name': 'Rich', 'balance_minor': MAX_MINOR})
     assert first.status_code == 201
 
-    # Each fits; the equity account on the other side would hold both.
     second = api_client.post(reverse('account-list'), {'name': 'Richer', 'balance_minor': 1})
+    assert second.status_code == 201
 
-    assert (second.status_code, second.data['code']) == (409, 'balance_limit_exceeded')
-    assert not Account.objects.filter(name='Richer').exists()
+    # Each fits; one more unit in the first would not.
+    moved = api_client.post(
+        reverse('transfer-list'),
+        {'from_account': second.data['id'], 'to_account': first.data['id'], 'amount_minor': 1},
+    )
+
+    assert (moved.status_code, moved.data['code']) == (409, 'balance_limit_exceeded')
+    assert Account.objects.get(pk=second.data['id']).balance_minor == 1
     assert ledger.accounts_out_of_balance() == []
 
 
