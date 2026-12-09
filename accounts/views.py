@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from accounts import access, approvals, bank, ledger, periods, receivables
 from accounts.errors import (
     DraftNotFound,
+    EntityNotFound,
     InvoiceNotFound,
     MatchNotFound,
     PartyNotFound,
@@ -19,6 +20,7 @@ from accounts.models import (
     BankMatch,
     BankTransaction,
     DraftEntry,
+    Entity,
     Invoice,
     JournalEntry,
     Party,
@@ -30,6 +32,7 @@ from accounts.permissions import (
     CanApprove,
     CanClosePeriods,
     CanManageAccess,
+    CanManageEntities,
     CanPost,
     CanPrepare,
     CanReconcile,
@@ -52,6 +55,7 @@ from accounts.serializers import (
     DecisionNoteSerializer,
     DraftEntrySerializer,
     DraftQuerySerializer,
+    EntitySerializer,
     EntryRequestSerializer,
     EntrySearchSerializer,
     ErrorSerializer,
@@ -80,7 +84,9 @@ from accounts.usecases import (
     AccountNotFound,
     EntryNotFound,
     close_account,
+    create_entity,
     delete_account,
+    intercompany_transfer,
     open_account,
     reopen_account,
     transfer,
@@ -157,7 +163,9 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
 
     @idempotent
     def create(self, request):
-        account = open_account(**validated(AccountSerializer, request.data), posted_by=request.user)
+        data = validated(AccountSerializer, request.data)
+        entity = data.pop('entity_id', None)
+        account = open_account(**data, entity=entity, posted_by=request.user)
         return Response(AccountSerializer(account).data, status=status.HTTP_201_CREATED)
 
     def retrieve(self, request, pk):
@@ -307,6 +315,21 @@ class TransferViewSet(IntegerIds, mixins.ListModelMixin, mixins.RetrieveModelMix
     def create(self, request):
         data = validated(TransferRequestSerializer, request.data)
         record = transfer(data['from_account'], data['to_account'], data['amount_minor'], posted_by=request.user)
+        return Response(TransferSerializer(record).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(
+        summary='Move money between asset accounts of two entities, keeping each entity balanced',
+        parameters=[IDEMPOTENCY_KEY],
+        request=TransferRequestSerializer,
+        responses={201: TransferSerializer, **REFUSED},
+    )
+    @action(detail=False, methods=['post'], permission_classes=[CanManageEntities])
+    @idempotent
+    def intercompany(self, request):
+        data = validated(TransferRequestSerializer, request.data)
+        record = intercompany_transfer(
+            data['from_account'], data['to_account'], data['amount_minor'], posted_by=request.user
+        )
         return Response(TransferSerializer(record).data, status=status.HTTP_201_CREATED)
 
 
@@ -760,6 +783,34 @@ def get_aging(request):
     return Response(AgingSerializer(receivables.aging(query['kind'], as_of=query.get('as_of'))).data)
 
 
+@extend_schema_view(
+    list=extend_schema(summary='List entities, oldest first'),
+    retrieve=extend_schema(
+        summary='Read an entity', parameters=[ID], responses={200: EntitySerializer, 404: ErrorSerializer}
+    ),
+    create=extend_schema(
+        summary='Create an entity: a set of books of its own',
+        responses={201: EntitySerializer, 404: ErrorSerializer},
+    ),
+)
+class EntityViewSet(IntegerIds, mixins.ListModelMixin, viewsets.GenericViewSet):
+    queryset = Entity.objects.all()
+    serializer_class = EntitySerializer
+    pagination_class = OldestFirst
+    permission_classes = [CanManageEntities]
+
+    def retrieve(self, request, pk):
+        try:
+            return Response(EntitySerializer(Entity.objects.get(pk=pk)).data)
+        except Entity.DoesNotExist:
+            raise EntityNotFound(pk)
+
+    def create(self, request):
+        data = validated(EntitySerializer, request.data)
+        entity = create_entity(data['code'], data['name'], data.get('base_currency', 'USD'), data.get('parent_id'))
+        return Response(EntitySerializer(entity).data, status=status.HTTP_201_CREATED)
+
+
 @extend_schema(
     summary='Total debits and credits per account',
     parameters=[TrialBalanceQuerySerializer],
@@ -768,5 +819,5 @@ def get_aging(request):
 @api_view(['GET'])
 def get_trial_balance(request):
     query = validated(TrialBalanceQuerySerializer, request.query_params)
-    report = ledger.trial_balance(as_of=query.get('as_of'))
+    report = ledger.trial_balance(as_of=query.get('as_of'), entity_id=query.get('entity'))
     return Response(TrialBalanceSerializer(report).data)

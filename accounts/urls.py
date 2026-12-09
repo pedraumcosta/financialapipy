@@ -15,6 +15,7 @@ router.register('periods', views.PeriodViewSet, basename='period')
 router.register('drafts', views.DraftViewSet, basename='draft')
 router.register('bank-matches', views.BankMatchViewSet, basename='bank-match')
 router.register('parties', views.PartyViewSet, basename='party')
+router.register('entities', views.EntityViewSet, basename='entity')
 router.register('invoices', views.InvoiceViewSet, basename='invoice')
 router.register('payments', views.PaymentViewSet, basename='payment')
 

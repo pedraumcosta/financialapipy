@@ -119,8 +119,9 @@ def post_to_locked_accounts(
     (with lock_accounts, in this transaction) to check a rule of its own.
     """
     lines = checked(lines)
-    debits: defaultdict[str, int] = defaultdict(int)
-    credits: defaultdict[str, int] = defaultdict(int)
+    # An entry balances within each entity it touches, in each currency.
+    debits: defaultdict[tuple[int, str], int] = defaultdict(int)
+    credits: defaultdict[tuple[int, str], int] = defaultdict(int)
     changes: defaultdict[int, int] = defaultdict(int)
     entry_date = entry_date or timezone.localdate()
     if enforce_access:
@@ -129,12 +130,12 @@ def post_to_locked_accounts(
         account = accounts[line.account_id]
         if account.closed_at:
             raise AccountClosed(f'Account {account.pk} is closed.')
-        debits[account.currency] += line.debit_minor
-        credits[account.currency] += line.credit_minor
+        debits[account.entity_id, account.currency] += line.debit_minor
+        credits[account.entity_id, account.currency] += line.credit_minor
         net_debit = line.debit_minor - line.credit_minor
         changes[account.pk] += net_debit if account.is_debit_normal else -net_debit
     if debits != credits:
-        raise UnbalancedEntry('Debits and credits must be equal in each currency.')
+        raise UnbalancedEntry('Debits and credits must be equal in each currency, within each entity.')
 
     # Every balance is checked before anything is written.
     for account_id, change in changes.items():
@@ -185,18 +186,19 @@ def check_draft(lines):
     """
     lines = checked(lines)
     accounts = Account.objects.in_bulk({line.account_id for line in lines if is_amount(line.account_id)})
-    debits: defaultdict[str, int] = defaultdict(int)
-    credits: defaultdict[str, int] = defaultdict(int)
+    # An entry balances within each entity it touches, in each currency.
+    debits: defaultdict[tuple[int, str], int] = defaultdict(int)
+    credits: defaultdict[tuple[int, str], int] = defaultdict(int)
     for line in lines:
         account = accounts.get(line.account_id)
         if account is None:
             raise AccountNotFound(line.account_id)
         if account.closed_at:
             raise AccountClosed(f'Account {account.pk} is closed.')
-        debits[account.currency] += line.debit_minor
-        credits[account.currency] += line.credit_minor
+        debits[account.entity_id, account.currency] += line.debit_minor
+        credits[account.entity_id, account.currency] += line.credit_minor
     if debits != credits:
-        raise UnbalancedEntry('Debits and credits must be equal in each currency.')
+        raise UnbalancedEntry('Debits and credits must be equal in each currency, within each entity.')
     return lines, accounts
 
 
@@ -233,20 +235,27 @@ def with_line_totals(accounts, as_of=None):
     )
 
 
-def trial_balance(as_of=None):
+def trial_balance(as_of=None, entity_id=None):
     """
     Total debits and credits per account, from the lines, in one query.
-    `as_of` keeps entries dated on or before that day.
+    `as_of` keeps entries dated on or before that day; `entity_id` keeps one
+    entity's accounts. Totals are per entity and currency, which is the
+    level at which the books balance.
     """
-    accounts = list(with_line_totals(Account.objects.order_by('code', 'pk'), as_of))
-    totals: defaultdict[str, dict[str, int]] = defaultdict(lambda: {'debit_minor': 0, 'credit_minor': 0})
+    chosen = Account.objects.order_by('entity_id', 'code', 'pk')
+    if entity_id is not None:
+        chosen = chosen.filter(entity_id=entity_id)
+    accounts = list(with_line_totals(chosen, as_of))
+    totals: defaultdict[tuple[int, str], dict[str, int]] = defaultdict(lambda: {'debit_minor': 0, 'credit_minor': 0})
     for account in accounts:
-        totals[account.currency]['debit_minor'] += account.debit_minor
-        totals[account.currency]['credit_minor'] += account.credit_minor
+        totals[account.entity_id, account.currency]['debit_minor'] += account.debit_minor
+        totals[account.entity_id, account.currency]['credit_minor'] += account.credit_minor
     return {
         'as_of': as_of,
         'accounts': accounts,
-        'totals': [{'currency': currency, **total} for currency, total in sorted(totals.items())],
+        'totals': [
+            {'entity': entity, 'currency': currency, **total} for (entity, currency), total in sorted(totals.items())
+        ],
         'balanced': all(total['debit_minor'] == total['credit_minor'] for total in totals.values()),
     }
 

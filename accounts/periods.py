@@ -46,8 +46,9 @@ def locked_period(period_id):
         raise PeriodNotFound(period_id)
 
 
-def retained_earnings_account(currency):
+def retained_earnings_account(entity_id, currency):
     account, _ = Account.objects.get_or_create(
+        entity_id=entity_id,
         code=f'RETAINED-{currency}',
         defaults={
             'name': f'Retained earnings ({currency})',
@@ -62,20 +63,21 @@ def income_transfer_lines(period):
     """
     The lines that bring every revenue and expense account to zero as of the
     end of the period, with the difference (the profit or loss) going to
-    retained earnings, per currency.
+    retained earnings, per entity and currency.
     """
     income_accounts = Account.objects.filter(type__in=[AccountType.REVENUE, AccountType.EXPENSE])
     lines = []
-    result_by_currency: dict[str, int] = {}
+    result_by_currency: dict[tuple[int, str], int] = {}
     for account in ledger.with_line_totals(income_accounts.order_by('pk'), as_of=period.end_date):
         net_debit = account.debit_minor - account.credit_minor
         if net_debit == 0:
             continue
         # The opposite of what the account holds.
         lines.append(ledger.credit(account.pk, net_debit) if net_debit > 0 else ledger.debit(account.pk, -net_debit))
-        result_by_currency[account.currency] = result_by_currency.get(account.currency, 0) + net_debit
-    for currency, net_debit in sorted(result_by_currency.items()):
-        retained = retained_earnings_account(currency)
+        key = (account.entity_id, account.currency)
+        result_by_currency[key] = result_by_currency.get(key, 0) + net_debit
+    for (entity_id, currency), net_debit in sorted(result_by_currency.items()):
+        retained = retained_earnings_account(entity_id, currency)
         if net_debit > 0:
             lines.append(ledger.debit(retained.pk, net_debit))  # a loss
         elif net_debit < 0:

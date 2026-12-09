@@ -7,6 +7,7 @@ from accounts.models import (
     BankTransaction,
     DraftEntry,
     DraftLine,
+    Entity,
     Invoice,
     InvoiceLine,
     JournalEntry,
@@ -19,26 +20,35 @@ from accounts.models import (
 
 
 class AccountSerializer(serializers.ModelSerializer):
+    # An id. Left out, the account goes to the main entity.
+    entity = serializers.IntegerField(source='entity_id', required=False)
+
     class Meta:
         model = Account
         fields = (
             'id',
+            'entity',
             'code',
             'name',
             'type',
             'balance_minor',
             'currency',
+            'counterparty',
             'restricted',
             'closed_at',
             'created_at',
             'updated_at',
         )
-        read_only_fields = ('restricted', 'closed_at')
+        read_only_fields = ('counterparty', 'restricted', 'closed_at')
+        # The code is unique within an entity; the use case reports a clash.
+        validators = []
 
 
 class AccountUpdateSerializer(AccountSerializer):
+    entity = serializers.IntegerField(source='entity_id', read_only=True)
+
     class Meta(AccountSerializer.Meta):
-        read_only_fields = ('code', 'type', 'balance_minor', 'currency', 'restricted', 'closed_at')
+        read_only_fields = ('code', 'type', 'balance_minor', 'currency', 'counterparty', 'restricted', 'closed_at')
 
     def update(self, instance, validated_data):
         instance.name = validated_data['name']
@@ -64,18 +74,21 @@ class TransferSerializer(serializers.ModelSerializer):
 
 class TrialBalanceQuerySerializer(serializers.Serializer):
     as_of = serializers.DateField(required=False)
+    entity = serializers.IntegerField(required=False)
 
 
 class TrialBalanceAccountSerializer(serializers.ModelSerializer):
+    entity = serializers.IntegerField(source='entity_id')
     debit_minor = serializers.IntegerField()
     credit_minor = serializers.IntegerField()
 
     class Meta:
         model = Account
-        fields = ('id', 'code', 'name', 'type', 'currency', 'debit_minor', 'credit_minor')
+        fields = ('id', 'entity', 'code', 'name', 'type', 'currency', 'debit_minor', 'credit_minor')
 
 
 class TrialBalanceTotalSerializer(serializers.Serializer):
+    entity = serializers.IntegerField()
     currency = serializers.CharField()
     debit_minor = serializers.IntegerField()
     credit_minor = serializers.IntegerField()
@@ -452,3 +465,11 @@ class AgingSerializer(serializers.Serializer):
     kind = serializers.CharField()
     as_of = serializers.DateField()
     parties = AgingPartySerializer(many=True)
+
+
+class EntitySerializer(serializers.ModelSerializer):
+    parent = serializers.IntegerField(source='parent_id', required=False, allow_null=True)
+
+    class Meta:
+        model = Entity
+        fields = ('id', 'code', 'name', 'base_currency', 'parent', 'created_at')

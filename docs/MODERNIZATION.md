@@ -16,6 +16,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 12. [Milestone 8: approvals](#12-milestone-8-approvals)
 13. [Milestone 9: reconciliation](#13-milestone-9-reconciliation)
 14. [Milestone 10: receivables and payables](#14-milestone-10-receivables-and-payables)
+15. [Milestone 11, part one: entities](#15-milestone-11-part-one-entities)
 
 ## 1. Defects in the 2021 code
 
@@ -617,3 +618,31 @@ Tests: 287, up from 264.
 - **Bills are not approved.** Issuing a bill needs the right to post; it does not go through a draft and an approver.
 - **Issuing invoices is serialized** by the counter row. That is the price of gapless numbers.
 - **No statements, reminders or recurring invoices.**
+
+## 15. Milestone 11, part one: entities
+
+Branch `modernize/m11a-entities`. The decisions are in [adr/0008-entities-and-intercompany.md](adr/0008-entities-and-intercompany.md). Milestone 11 is split in two: this part is several sets of books; the next is currencies and consolidation.
+
+### What changed
+
+- **Entities** (`entity`): a code, a name, a base currency and an optional parent. Every account belongs to one. Existing accounts joined `MAIN`.
+- **An entry balances within each entity it touches**, per currency: in the service and in the database trigger, which now groups by the account's entity.
+- **Intercompany transfers**: one entry of four lines through a pair of mirror accounts, `IC-<code>-<currency>`, whose balances are always opposite. An ordinary transfer across entities is refused.
+- **Per entity**: account codes, opening-balance and retained-earnings accounts, receivable and payable control accounts, invoice numbers.
+- **The trial balance** totals per entity and can be filtered to one.
+- A permission, `accounts.manage_entities`. Endpoints: `/api/v1/entities`, `/api/v1/transfers/intercompany`; accounts take an `entity`.
+
+### Checked
+
+- An entry that debits one entity's bank and credits another's, written directly to the tables: refused at commit.
+- A transfer of 5,000 from parent to subsidiary, then 7,000 back: the mirror accounts read +5,000 and -5,000, then -2,000 and +2,000, through the same two accounts.
+- A migration test takes a database from before this milestone forward (its account is in `MAIN`) and back.
+
+Tests: 300, up from 287.
+
+### Deliberately missing after this part
+
+- **Permissions do not know about entities.**
+- **Periods are shared by all entities.**
+- **Intercompany transfers need one currency**, and nothing settles a balance except another transfer.
+- **No consolidated report yet**, and no currency conversion: the next part.

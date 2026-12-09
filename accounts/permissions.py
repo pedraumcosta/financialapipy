@@ -9,6 +9,7 @@ which is granted to a user or to a group in the admin:
     accounts.approve_entries  approve or reject drafts prepared by someone else
     accounts.manage_account_access  restrict an account and choose who may post to it
     accounts.reconcile        confirm, reject and create matches between bank lines and entries
+    accounts.manage_entities  create entities and move money between them
 
 accounts.post_entries posts without an approval. Where every entry must be
 approved, grant prepare_entries and approve_entries and leave it out.
@@ -40,6 +41,7 @@ PREPARE_ENTRIES = 'accounts.prepare_entries'
 APPROVE_ENTRIES = 'accounts.approve_entries'
 MANAGE_ACCOUNT_ACCESS = 'accounts.manage_account_access'
 RECONCILE = 'accounts.reconcile'
+MANAGE_ENTITIES = 'accounts.manage_entities'
 
 CanPost = read_or(POST_ENTRIES)
 CanClosePeriods = read_or(CLOSE_PERIODS)
@@ -47,4 +49,5 @@ CanPrepare = read_or(PREPARE_ENTRIES)
 CanApprove = read_or(APPROVE_ENTRIES)
 CanManageAccess = read_or(MANAGE_ACCOUNT_ACCESS)
 CanReconcile = read_or(RECONCILE)
+CanManageEntities = read_or(MANAGE_ENTITIES)
 CanReverse = read_or(REVERSE_ENTRIES)

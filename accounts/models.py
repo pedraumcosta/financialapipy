@@ -22,6 +22,43 @@ class AccountType(models.TextChoices):
 DEBIT_NORMAL = frozenset({AccountType.ASSET, AccountType.EXPENSE})
 
 
+class Entity(models.Model):
+    """
+    One set of books: a company, a subsidiary, a branch. Every account
+    belongs to one entity, and a journal entry balances within each entity
+    it touches. Entities form a tree for consolidation.
+    """
+
+    code = models.CharField(max_length=16, unique=True)
+    name = models.CharField(max_length=255)
+    # The currency the entity keeps its books in.
+    base_currency = models.CharField(max_length=3, default='USD', validators=[validate_currency_code])
+    parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT, related_name='children')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'entity'
+        permissions = [
+            ('manage_entities', 'Can create entities and move money between them'),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=~Q(parent=F('id')), name='entity_is_not_its_own_parent'),
+        ]
+
+
+MAIN_ENTITY_CODE = 'MAIN'
+
+
+def default_entity():
+    """The entity an account belongs to when none is named: the first set of books, created on demand."""
+    entity, _ = Entity.objects.get_or_create(code=MAIN_ENTITY_CODE, defaults={'name': 'Main entity'})
+    return entity
+
+
+def default_entity_id():
+    return default_entity().pk
+
+
 class AccountManager(models.Manager):
     def find_by_name(self, name):
         return self.filter(name=name)
@@ -38,8 +75,14 @@ class Account(models.Model):
     equity account may go below zero (a deficit).
     """
 
-    # Optional. PostgreSQL's UNIQUE allows any number of NULLs.
-    code = models.CharField(max_length=32, unique=True, null=True, blank=True)
+    entity = models.ForeignKey(Entity, on_delete=models.PROTECT, related_name='accounts', default=default_entity_id)
+    # Optional, and unique within the entity. PostgreSQL's unique indexes
+    # allow any number of NULLs.
+    code = models.CharField(max_length=32, null=True, blank=True)  # noqa: DJ001  (NULL means no code; '' would collide)
+    # Set on an intercompany account: the entity on the other side. Its
+    # balance is what that entity owes this one, and is negative when this
+    # one owes. Removed when the two are consolidated.
+    counterparty = models.ForeignKey(Entity, null=True, blank=True, on_delete=models.PROTECT, related_name='+')
     name = models.CharField(max_length=255)
     type = models.CharField(max_length=9, choices=AccountType.choices, default=AccountType.ASSET)
     balance_minor = models.BigIntegerField(default=0, validators=[MinValueValidator(0)])
@@ -57,9 +100,10 @@ class Account(models.Model):
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=Q(balance_minor__gte=0) | Q(type=AccountType.EQUITY),
+                condition=Q(balance_minor__gte=0) | Q(type=AccountType.EQUITY) | Q(counterparty__isnull=False),
                 name='account_balance_minor_non_negative',
             ),
+            models.UniqueConstraint(fields=['entity', 'code'], name='account_code_unique_per_entity'),
             models.CheckConstraint(
                 condition=Q(type__in=AccountType.values),
                 name='account_type_known',
@@ -72,7 +116,7 @@ class Account(models.Model):
 
     @property
     def may_go_negative(self):
-        return self.type == AccountType.EQUITY
+        return self.type == AccountType.EQUITY or self.counterparty_id is not None
 
 
 class JournalEntry(models.Model):
@@ -606,6 +650,7 @@ class Invoice(models.Model):
         PAID = 'paid'
         VOID = 'void'
 
+    entity = models.ForeignKey(Entity, on_delete=models.PROTECT, related_name='invoices', default=default_entity_id)
     kind = models.CharField(max_length=10, choices=Kind.choices)
     party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='invoices')
     status = models.CharField(max_length=5, choices=Status.choices, default=Status.DRAFT)
@@ -626,7 +671,9 @@ class Invoice(models.Model):
         db_table = 'invoice'
         constraints = [
             models.UniqueConstraint(
-                fields=['kind', 'number'], condition=Q(number__isnull=False), name='invoice_number_unique_per_kind'
+                fields=['entity', 'kind', 'number'],
+                condition=Q(number__isnull=False),
+                name='invoice_number_unique_per_entity_and_kind',
             ),
             models.CheckConstraint(
                 condition=Q(paid_minor__gte=0) & Q(paid_minor__lte=F('total_minor')),

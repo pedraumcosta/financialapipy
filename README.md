@@ -21,7 +21,7 @@ Questions: `pcosta@gmail.com`.
 | The secret key was in the repository. Django 1.11 had been out of support since 2020. | Settings from the environment; the app refuses to start without a key. Python 3.12, Django 5.2 LTS, PostgreSQL 16. | `financial_services/settings.py` |
 | No CI, no container, tests on Django's runner. | 215 tests on pytest; CI runs lint, the formatter, a type check of the service layer, the deployment checklist with warnings as errors, a validation of the generated OpenAPI description, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
 
-What it still is not: a product. There is one set of books in one currency at a time: no entities, no conversion, no consolidation. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
+What it still is not: a product. There is no currency conversion and no consolidated report yet. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
 
 ## Run it
 
@@ -99,6 +99,7 @@ Any authenticated user may read. Writing needs a Django permission, granted to a
 | `accounts.approve_entries` | Approve or reject drafts prepared by someone else |
 | `accounts.manage_account_access` | Restrict an account and choose who may post to it |
 | `accounts.reconcile` | Confirm, reject and create matches between bank lines and entries |
+| `accounts.manage_entities` | Create entities and move money between them |
 
 A superuser has all of them. `post_entries` posts without an approval; to make approval mandatory, grant `prepare_entries` and `approve_entries` and withhold it.
 
@@ -110,7 +111,7 @@ A trailing slash is optional on every path.
 | Method | Path | Body or query | Success | Refused with |
 |---|---|---|---|---|
 | GET | `/api/v1/accounts` | | 200, a page of accounts | |
-| POST | `/api/v1/accounts` | `name`; optional `balance_minor` (opening balance, default 0), `currency` (default `USD`), `type` (default `asset`) and `code` (unique) | 201, the account | 400 |
+| POST | `/api/v1/accounts` | `name`; optional `balance_minor` (opening balance, default 0), `currency` (default `USD`), `type` (default `asset`), `code` (unique in its entity) and `entity` (default: the main one) | 201, the account | 400, 404, 409 |
 | GET | `/api/v1/accounts/<id>` | | 200, the account | 404 |
 | PUT | `/api/v1/accounts/<id>` | `name` | 200, the account | 400, 404 |
 | DELETE | `/api/v1/accounts/<id>` | | 204 | 404, 409 |
@@ -145,7 +146,9 @@ A trailing slash is optional on every path.
 | POST | `/api/v1/payments` | `kind`, `party`, `bank_account`, `amount_minor`, `applications` (each `invoice`, `amount_minor`), optional `paid_on` | 201, the payment | 400, 404, 409, 422 |
 | POST | `/api/v1/payments/<id>/void` | optional `entry_date` | 200, the payment | 404, 409 |
 | GET | `/api/v1/aging` | optional query `kind` (default `receivable`), `as_of` | 200, outstanding per party by days past due | 400 |
-| GET | `/api/v1/trial-balance` | optional query `as_of=YYYY-MM-DD` | 200, debits and credits per account | 400 |
+| GET, POST | `/api/v1/entities` | `code`, `name`, optional `base_currency`, `parent` | 200, 201 | 400, 404 |
+| POST | `/api/v1/transfers/intercompany` | `from_account`, `to_account`, `amount_minor` | 201, the transfer | 400, 404, 409, 422 |
+| GET | `/api/v1/trial-balance` | optional query `as_of=YYYY-MM-DD`, `entity` | 200, debits and credits per account | 400 |
 
 There is no `PUT`, `PATCH` or `DELETE` on an entry or a transfer. The journal is append-only, in the API and in the database; a mistake is corrected with a reversal.
 
@@ -158,7 +161,7 @@ Follow `next` until it is `null`. `page_size` sets the size of a page (default 5
 
 ### Accounts
 ```
-{"id": 1, "code": null, "name": "Casper", "type": "asset", "balance_minor": 100000, "currency": "USD", "created_at": "2026-12-05T00:13:02.525337Z", "updated_at": "2026-12-05T00:13:02.525347Z"}
+{"id": 1, "entity": 1, "code": null, "name": "Casper", "type": "asset", "balance_minor": 100000, "currency": "USD", "counterparty": null, "restricted": false, "closed_at": null, "created_at": "2026-12-05T00:13:02.525337Z", "updated_at": "2026-12-05T00:13:02.525347Z"}
 ```
 The balance of an account is the sum of its lines in the journal, and it changes only when an entry is posted. An opening balance is itself an entry, against the equity account `OPENING-<currency>`, which the API creates when it is first needed. `type` is one of `asset`, `liability`, `equity`, `revenue` and `expense`. `PUT` changes the name and ignores every other field. `DELETE` is refused with 409 while the account holds money (`account_not_empty`) or appears in the journal (`account_has_history`).
 
@@ -198,6 +201,17 @@ curl -X POST http://localhost:8000/api/v1/drafts/1/approve -H 'Authorization: To
 `GET /api/v1/drafts?status=pending` is the approver's queue. The ledger's rules are checked at the approval, against the accounts as they are then, so a draft can be refused for a balance that fell or a period that closed while it waited; it then stays pending. For a closed period the approver can send another `entry_date`. The posted entry has `posted_by` (the approver) and `prepared_by`. The design is in [docs/adr/0005-approvals-and-separation-of-duties.md](docs/adr/0005-approvals-and-separation-of-duties.md).
 
 An account can be restricted to named users with `PUT /api/v1/accounts/<id>/access` and `{"restricted": true, "users": [3, 4]}`. Anyone else who posts a line to it, by any route, gets 403 `account_forbidden`.
+
+### Entities
+An entity is one set of books: a company, a subsidiary. Every account belongs to one; an account that names none joins the main entity, `MAIN`. Each entity has its own account codes, its own opening-balance, retained-earnings and control accounts, and its own invoice numbers.
+
+An entry must balance within each entity it touches, so an ordinary transfer between accounts of two entities is refused (422 `different_entities`). Money between entities moves with an intercompany transfer:
+```
+curl -X POST http://localhost:8000/api/v1/transfers/intercompany \
+     -H 'Authorization: Token <token>' -H 'Content-Type: application/json' \
+     -d '{"from_account": 1, "to_account": 12, "amount_minor": 5000}'
+```
+It posts one entry of four lines. Besides the two bank accounts, each entity gets a line on its intercompany account for the other (`IC-<code>-<currency>`), which holds what the other owes it: after the transfer above one reads 5,000 and its mirror -5,000. `GET /api/v1/trial-balance?entity=2` reports one entity. The design is in [docs/adr/0008-entities-and-intercompany.md](docs/adr/0008-entities-and-intercompany.md).
 
 ### Invoices, bills and payments
 An invoice to a customer is a document of kind `receivable`; a bill from a vendor is `payable`. A draft posts nothing. Issuing it dates it, gives an invoice the next number (numbers have no gaps) and posts its entry: a receivable debits `AR-<currency>` and credits the revenue account of each line.
@@ -281,7 +295,9 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 400 | `invalid_idempotency_key` | The `Idempotency-Key` header is empty or longer than 255 characters. |
 | 401 | | No credentials, or a token that is not valid. |
 | 403 | | The user lacks the permission. |
-| 404 | `account_not_found`, `entry_not_found`, `period_not_found` | An account, entry or period in the URL or the body does not exist. |
+| 404 | `account_not_found`, `entry_not_found`, `period_not_found`, `entity_not_found` | An account, entry, period or entity in the URL or the body does not exist. |
+| 409 | `account_code_taken` | The entity already has an account with that code. |
+| 422 | `different_entities`, `same_entity` | A transfer was asked across entities, or an intercompany transfer within one. |
 | 409 | `insufficient_funds` | The entry would take an account below zero. |
 | 409 | `account_not_empty`, `account_has_history` | The account cannot be deleted in its current state. |
 | 409 | `entry_already_reversed` | The entry has a reversal already. |
@@ -322,7 +338,7 @@ The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 
 ## Limitations
 - Periods exist, but there is no fiscal calendar, and a close only locks: it does not check that the period reconciles.
-- One set of books. No entities, no tenants, no consolidation; a transfer between currencies is refused.
+- Entities share users, permissions and accounting periods. There is no consolidated report and no currency conversion yet.
 - Receivables and payables are the minimum: no tax, credit notes, money on account or reminders.
 - Approval is one step by one person: no chains, no amount thresholds. Account restrictions cover posting, not reading.
 - Without an `Idempotency-Key`, a request that is sent twice is executed twice.

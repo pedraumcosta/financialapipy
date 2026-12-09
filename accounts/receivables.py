@@ -54,13 +54,14 @@ DEFAULT_TERMS = datetime.timedelta(days=30)
 AGING_BUCKETS = ('current', 'days_1_30', 'days_31_60', 'days_61_90', 'days_over_90')
 
 
-def control_account(kind, currency):
-    """Accounts receivable or accounts payable for a currency, created on first use."""
+def control_account(kind, entity_id, currency):
+    """Accounts receivable or accounts payable of an entity for a currency, created on first use."""
     code, name, account_type = {
         RECEIVABLE: (f'AR-{currency}', f'Accounts receivable ({currency})', AccountType.ASSET),
         PAYABLE: (f'AP-{currency}', f'Accounts payable ({currency})', AccountType.LIABILITY),
     }[kind]
     account, _ = Account.objects.get_or_create(
+        entity_id=entity_id,
         code=code,
         # Restricted, with nobody listed: no user posts to it by hand.
         defaults={'name': name, 'type': account_type, 'currency': currency, 'restricted': True},
@@ -92,6 +93,9 @@ def create_invoice(kind, party_id, lines, currency='USD', reference='', issued_o
     if not lines:
         raise InvalidInvoice('A document needs at least one line.')
     accounts = Account.objects.in_bulk({line['account'] for line in lines})
+    entities = {account.entity_id for account in accounts.values()}
+    if len(entities) > 1:
+        raise InvalidInvoice('The lines of a document belong to one entity.')
     for line in lines:
         account = accounts.get(line['account'])
         if account is None:
@@ -108,6 +112,7 @@ def create_invoice(kind, party_id, lines, currency='USD', reference='', issued_o
 
     with transaction.atomic():
         invoice = Invoice.objects.create(
+            entity_id=entities.pop(),
             kind=kind,
             party=party,
             currency=currency,
@@ -148,10 +153,11 @@ def issue_invoice(invoice_id, user=None):
             raise InvoiceNotDraft(f'Invoice {invoice_id} is already {invoice.status}.')
         invoice.issued_on = invoice.issued_on or timezone.localdate()
         invoice.due_on = invoice.due_on or invoice.issued_on + DEFAULT_TERMS
-        control = control_account(invoice.kind, invoice.currency)
+        control = control_account(invoice.kind, invoice.entity_id, invoice.currency)
         lines = list(invoice.lines.order_by('pk'))
         if invoice.kind == RECEIVABLE:
-            invoice.number = next_number('invoice')
+            # Each entity numbers its own invoices.
+            invoice.number = next_number(f'invoice:{invoice.entity_id}')
             entry_lines = [ledger.debit(control.pk, invoice.total_minor)]
             entry_lines += [ledger.credit(line.account_id, line.amount_minor) for line in lines]
             memo = f'Invoice {invoice.number} to {invoice.party.name}'
@@ -241,6 +247,8 @@ def record_payment(kind, party_id, bank_account_id, amount_minor, applications, 
                 raise InvalidPayment(f'Invoice {invoice_id} is not a {kind} of party {party_id}.')
             if invoice.status != Invoice.Status.OPEN:
                 raise InvoiceNotOpen(f'Invoice {invoice_id} is {invoice.status}.')
+            if invoice.entity_id != bank.entity_id:
+                raise InvalidPayment(f'Invoice {invoice_id} and the bank account belong to different entities.')
             if invoice.currency != bank.currency:
                 raise InvalidPayment(
                     f'Invoice {invoice_id} is in {invoice.currency}; the bank account is in {bank.currency}.'
@@ -250,7 +258,7 @@ def record_payment(kind, party_id, bank_account_id, amount_minor, applications, 
                     f'Invoice {invoice_id} has {invoice.outstanding_minor} outstanding; {applied} was applied.'
                 )
 
-        control = control_account(kind, bank.currency)
+        control = control_account(kind, bank.entity_id, bank.currency)
         party = Party.objects.get(pk=party_id)
         if kind == RECEIVABLE:
             lines = [ledger.debit(bank.pk, amount_minor), ledger.credit(control.pk, amount_minor)]
@@ -372,7 +380,7 @@ def tie_out():
     for kind, prefix in ((RECEIVABLE, 'AR-'), (PAYABLE, 'AP-')):
         for account in Account.objects.filter(code__startswith=prefix):
             open_total = Invoice.objects.filter(
-                kind=kind, currency=account.currency, status=Invoice.Status.OPEN
+                kind=kind, entity_id=account.entity_id, currency=account.currency, status=Invoice.Status.OPEN
             ).aggregate(total=Coalesce(Sum(F('total_minor') - F('paid_minor')), 0))['total']
             if open_total != account.balance_minor:
                 differences.append({'account': account.code, 'ledger': account.balance_minor, 'subledger': open_total})

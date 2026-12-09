@@ -5,6 +5,8 @@ import pytest
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 
+from accounts.models import default_entity
+
 backfill = importlib.import_module('accounts.migrations.0005_backfill_balance_minor')
 
 LEGACY = '0002_account_balance'  # the schema at tag v2021-prototype
@@ -118,8 +120,8 @@ def test_opening_balance_migration_preserves_every_balance(migrate_accounts):
     assert {pk: Account.objects.get(pk=pk).balance_minor for pk in held} == held
     assert ledger.accounts_out_of_balance() == []
     assert ledger.trial_balance()['totals'] == [
-        {'currency': 'EUR', 'debit_minor': 5000, 'credit_minor': 5000},
-        {'currency': 'USD', 'debit_minor': 165025, 'credit_minor': 165025},
+        {'entity': default_entity().pk, 'currency': 'EUR', 'debit_minor': 5000, 'credit_minor': 5000},
+        {'entity': default_entity().pk, 'currency': 'USD', 'debit_minor': 165025, 'credit_minor': 165025},
     ]
     # One entry per account that held money; the empty account has no history.
     assert JournalEntry.objects.count() == 3
@@ -177,3 +179,21 @@ def test_matched_entries_become_confirmed_matches_and_back(migrate_accounts):
 
     BankTransaction = migrate_accounts(before, model='BankTransaction')
     assert dict(BankTransaction.objects.values_list('external_id', 'matched_entry_id')) == {'a': entry.pk, 'b': None}
+
+
+# Entities: existing accounts and documents join the main entity
+
+
+@pytest.mark.django_db(transaction=True)
+def test_existing_accounts_join_the_main_entity(migrate_accounts):
+    Account = migrate_accounts('0021_receivables_and_payables')
+    cash = Account.objects.create(name='Cash', code='1000', balance_minor=500)
+
+    migrate_accounts.to_latest()
+    from accounts.models import Account, Entity
+
+    entity = Entity.objects.get()
+    assert (entity.code, Account.objects.get(pk=cash.pk).entity_id) == ('MAIN', entity.pk)
+
+    Account = migrate_accounts('0021_receivables_and_payables')
+    assert Account.objects.get(pk=cash.pk).code == '1000'
