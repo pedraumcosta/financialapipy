@@ -1,96 +1,105 @@
-from accounts.models import Account, Transfer
 from django.db import transaction
 from django.db.models import ProtectedError
 
-
-class DomainError(Exception):
-    """A business rule refused the request. `code` names the rule for API clients."""
-    code = 'domain_error'
-
-
-class AccountNotFound(DomainError):
-    code = 'account_not_found'
-
-    def __init__(self, account_id):
-        super().__init__(f'Account {account_id} does not exist.')
-
-
-class InsufficientFunds(DomainError):
-    code = 'insufficient_funds'
-
-
-class InvalidAmount(DomainError):
-    code = 'invalid_amount'
+from accounts import ledger
+from accounts.errors import (  # noqa: F401  (the errors are part of this module's interface)
+    AccountHasHistory,
+    AccountNotEmpty,
+    AccountNotFound,
+    CurrencyMismatch,
+    DomainError,
+    EntryAlreadyReversed,
+    EntryNotFound,
+    InsufficientFunds,
+    InvalidAmount,
+    InvalidEntry,
+    NotAnAssetAccount,
+    SameAccount,
+    UnbalancedEntry,
+)
+from accounts.models import Account, AccountType, Transfer
 
 
-class SameAccount(DomainError):
-    code = 'same_account'
+def opening_balance_account(currency):
+    """The equity account that is the other side of every opening balance in `currency`."""
+    account, _ = Account.objects.get_or_create(
+        code=f'OPENING-{currency}',
+        defaults={
+            'name': f'Opening balances ({currency})',
+            'type': AccountType.EQUITY,
+            'currency': currency,
+        },
+    )
+    return account
 
 
-class CurrencyMismatch(DomainError):
-    code = 'currency_mismatch'
-
-
-class AccountNotEmpty(DomainError):
-    code = 'account_not_empty'
-
-
-class AccountHasTransfers(DomainError):
-    code = 'account_has_transfers'
+def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, code=None):
+    """
+    Create an account. An opening balance is not a number written on the
+    account: it is an entry between the account and the opening-balance
+    equity account, so it appears in the journal like any other money.
+    """
+    with transaction.atomic():
+        account = Account.objects.create(name=name, currency=currency, type=type, code=code)
+        if balance_minor:
+            equity = opening_balance_account(currency)
+            if account.is_debit_normal:
+                lines = [ledger.debit(account.pk, balance_minor), ledger.credit(equity.pk, balance_minor)]
+            else:
+                lines = [ledger.debit(equity.pk, balance_minor), ledger.credit(account.pk, balance_minor)]
+            ledger.post_entry(lines, memo='Opening balance')
+            account.refresh_from_db()
+        return account
 
 
 def transfer(from_account_id, to_account_id, amount_minor):
     """
-    Move amount_minor from one account to another and return the Transfer
-    that records it. Either both balances change and the record exists, or
-    nothing changes.
+    Move amount_minor from one asset account to another and return the
+    Transfer that records it. The money moves in one journal entry: a debit
+    to the destination and a credit to the source. Either the entry, both
+    balances and the record are committed, or nothing is.
     """
-    if not isinstance(amount_minor, int) or amount_minor <= 0:
+    if not ledger.is_amount(amount_minor) or amount_minor == 0:
         raise InvalidAmount('amount_minor must be a positive integer.')
     if from_account_id == to_account_id:
         raise SameAccount('from_account and to_account must be different accounts.')
 
     with transaction.atomic():
-        # Both rows are locked until commit, so no other transfer can change a
-        # balance between the funds check and the update. They are locked in
-        # primary-key order so that two transfers in opposite directions wait
-        # for the same first row instead of each holding one and waiting for
-        # the other.
-        accounts = {}
-        for account_id in sorted((from_account_id, to_account_id)):
-            try:
-                accounts[account_id] = Account.objects.select_for_update().get(pk=account_id)
-            except Account.DoesNotExist:
-                raise AccountNotFound(account_id)
+        # Both rows stay locked until commit, so no other posting can change
+        # a balance between the funds check and the update.
+        accounts = ledger.lock_accounts([from_account_id, to_account_id])
         source = accounts[from_account_id]
         destination = accounts[to_account_id]
 
+        for account in (source, destination):
+            if account.type != AccountType.ASSET:
+                raise NotAnAssetAccount(f'Account {account.pk} is a {account.type} account.')
         if source.currency != destination.currency:
             raise CurrencyMismatch(
                 f'Account {source.pk} is in {source.currency} '
                 f'and account {destination.pk} is in {destination.currency}.'
             )
-        if source.balance_minor < amount_minor:
-            raise InsufficientFunds(f'Account {source.pk} does not hold {amount_minor}.')
 
-        source.balance_minor -= amount_minor
-        destination.balance_minor += amount_minor
-        source.save(update_fields=['balance_minor', 'updated_at'])
-        destination.save(update_fields=['balance_minor', 'updated_at'])
+        entry = ledger.post_to_locked_accounts(
+            accounts,
+            [ledger.debit(destination.pk, amount_minor), ledger.credit(source.pk, amount_minor)],
+            memo=f'Transfer from account {source.pk} to account {destination.pk}',
+        )
         return Transfer.objects.create(
             from_account=source,
             to_account=destination,
             amount_minor=amount_minor,
             currency=source.currency,
+            entry=entry,
         )
 
 
 def delete_account(account_id):
     """
-    Delete an account that holds no money and appears in no transfer.
+    Delete an account that holds no money and has never been posted to.
     """
     with transaction.atomic():
-        # Locked so that a transfer cannot credit the account between the
+        # Locked so that an entry cannot post to the account between the
         # balance check and the delete.
         try:
             account = Account.objects.select_for_update().get(pk=account_id)
@@ -101,4 +110,4 @@ def delete_account(account_id):
         try:
             account.delete()
         except ProtectedError:
-            raise AccountHasTransfers(f'Account {account_id} appears in transfers.')
+            raise AccountHasHistory(f'Account {account_id} appears in the journal.')

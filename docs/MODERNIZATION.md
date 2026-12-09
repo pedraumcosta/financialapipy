@@ -1,12 +1,13 @@
 # Modernization notes
 
-This repository was written in 2021 as a prototype on Django 1.11 and MySQL. That code is kept at the tag `v2021-prototype`, and the history before it is not rewritten. Since December 2026 it is being rebuilt in milestones. This document covers milestone 1, on the branch `modernize/m1`.
+This repository was written in 2021 as a prototype on Django 1.11 and MySQL. That code is kept at the tag `v2021-prototype`, and the history before it is not rewritten. Since December 2026 it is being rebuilt in milestones. Sections 1 to 5 were written for milestone 1 and describe the code as that milestone left it. Each later milestone adds a section of its own.
 
 1. [Defects in the 2021 code](#1-defects-in-the-2021-code)
 2. [Milestone map](#2-milestone-map)
 3. [Concurrency: measured results](#3-concurrency-measured-results)
 4. [Upgrade breaks, Django 1.11 to 5.2](#4-upgrade-breaks-django-111-to-52)
 5. [Deliberately missing after milestone 1](#5-deliberately-missing-after-milestone-1)
+6. [Milestone 2: the ledger](#6-milestone-2-the-ledger)
 
 ## 1. Defects in the 2021 code
 
@@ -162,8 +163,8 @@ Each defect was checked by reading the source. Those marked **reproduced** were 
 
 | Milestone | Scope |
 |---|---|
-| **M1** (this branch) | Python 3.12, Django 5.2 LTS, PostgreSQL 16, settings from the environment, pytest-django, CI. Money as integer minor units with a currency. Atomic, locked, recorded transfer behind `POST /api/v1/transfers`. Balance writable only through a transfer. |
-| **M2** | Double-entry ledger: journal entries and lines, balanced-entry enforcement, immutable entries with reversal, opening-balance migration, trial balance. |
+| **M1** (merged, pull request 1) | Python 3.12, Django 5.2 LTS, PostgreSQL 16, settings from the environment, pytest-django, CI. Money as integer minor units with a currency. Atomic, locked, recorded transfer behind `POST /api/v1/transfers`. Balance writable only through a transfer. |
+| **M2** (section 6) | Double-entry ledger: journal entries and lines, balanced-entry enforcement, immutable entries with reversal, opening-balance migration, trial balance. |
 | **M3** | Idempotency keys on posting endpoints, a deduplicating bank-transaction import, one Celery task run on commit. |
 | **M4** | DRF viewsets and routers, auth and permissions, pagination, transaction search. |
 | **M5** | Lint and type gates in CI, Dockerfile, README rewritten, further decision records. |
@@ -257,3 +258,47 @@ With the values in `.env.example`, three more appear, as intended for a developm
 - `security.W020`: `ALLOWED_HOSTS` is empty.
 
 With `DEBUG` off and no `SECRET_KEY`, the check does not run at all: the settings refuse to load.
+
+## 6. Milestone 2: the ledger
+
+Branch `modernize/m2-ledger`. The decisions and their alternatives are in [adr/0002-where-the-ledger-rules-live.md](adr/0002-where-the-ledger-rules-live.md).
+
+### What changed
+
+- **A balance is the sum of journal lines.** `journal_entry` and `journal_line` hold every movement of money. `accounts/ledger.py` is the only code that inserts lines or changes `Account.balance_minor`, which is now a cache of the lines.
+- **An account has a type** (asset, liability, equity, revenue, expense) and an optional unique `code`. The type decides which side raises the balance.
+- **A transfer owns one entry**: a debit to the destination, a credit to the source. `Transfer` stays as the business record and points at its entry. Transfers are between asset accounts.
+- **An opening balance is an entry** against the equity account `OPENING-<currency>`. This closes the item in section 5 about money created from nothing by `POST /api/v1/accounts/`.
+- **Existing balances became history.** Migration `0009` posts one opening entry per account that holds money. A test migrates a database from the pre-ledger schema and checks that every balance is unchanged and equals the sum of its lines; the migration is reversible.
+- **The database holds the rules** (migration `0010`): an entry balances, per currency, checked at commit; the journal is append-only; a posted entry accepts no more lines; an entry is reversed at most once.
+- **Reversal** (`ledger.reverse_entry`) posts the mirror entry, linked to the original. It has no endpoint until milestone 4.
+- **`GET /api/v1/trial-balance`**, optionally `?as_of=YYYY-MM-DD`, computed from the lines in one query whatever the number of accounts.
+- **`manage.py verify_ledger`** recomputes every balance from the lines and exits non-zero on a difference.
+- `account_has_transfers` is now `account_has_history`: an account that appears in the journal cannot be deleted.
+
+### Measured
+
+On 2026-12-09, same machine and versions as section 3. 3,000 sequential transfers between two accounts, one connection, best of three runs.
+
+| Code | Per transfer | Transfers a second |
+|---|---|---|
+| Milestone 1 (two balance updates, one `Transfer` row) | 2.02 ms | 494 |
+| Milestone 2 (the same, plus one entry and two lines) | 2.61 ms | 383 |
+| Milestone 2 with the triggers disabled | 2.51 ms | 398 |
+
+The ledger adds 0.59 ms to a transfer, 29%. Of that, 0.10 ms is the triggers and the rest is the three extra inserts. This is one sequential client; it says nothing about contention.
+
+Tests: 119, up from 82. Those that check the database rules write rows with the ORM, bypassing the service, and run in real transactions, because the balance trigger fires at commit. The property test (Hypothesis, 50 generated sequences of up to 25 transfers among four accounts) asserts that every cached balance equals the sum of its lines and that the trial balance balances. It was checked by breaking the balance update for one amount: it fails.
+
+Eight concurrent reversals of one entry post exactly one; the other seven are refused.
+
+### Deliberately missing after milestone 2
+
+- **Accounting periods and a close.** Any entry can be posted with any date, including one in a period a real system would have locked.
+- **Overdraft policy is fixed.** Every account except equity must stay at or above zero. There are no credit limits and no accounts that are allowed to be overdrawn.
+- **Closing an account.** Still no "closed" state; an account with history can be neither deleted nor retired.
+- **`TRUNCATE` and trigger removal.** Not prevented; the application still connects as the owner of the tables.
+- **Pre-ledger transfers** have no entries. Their effect is inside the opening balances.
+- **One hot row.** Every opening balance in a currency locks that currency's equity account. Fine for opening accounts; the pattern would not suit a busy revenue account (see the decision record).
+- **No endpoint posts a general entry or a reversal.** That is milestone 4, with authentication. Idempotency is milestone 3.
+- **The `bigint` overflow** of section 5 is unchanged (milestone 5).

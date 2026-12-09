@@ -12,9 +12,10 @@ import time
 import pytest
 from django.db import connection, transaction
 from django.db.models import Sum
-from accounts.models import Account, Transfer
+from accounts.ledger import accounts_out_of_balance
+from accounts.models import Account, AccountType, Transfer
 from accounts.tests.legacy_transfer_2021 import legacy_transfer
-from accounts.usecases import InsufficientFunds, transfer
+from accounts.usecases import InsufficientFunds, open_account, transfer
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -72,7 +73,8 @@ def balances(*accounts):
 
 
 def total_money():
-    return Account.objects.aggregate(total=Sum('balance_minor'))['total']
+    assets = Account.objects.filter(type=AccountType.ASSET)
+    return assets.aggregate(total=Sum('balance_minor'))['total']
 
 
 # The 2021 algorithm
@@ -118,9 +120,9 @@ def test_2021_algorithm_reports_twenty_transfers_and_applies_one():
 # The current use case
 
 def test_second_transfer_waits_for_the_first_and_is_then_refused():
-    source = Account.objects.create(name='Source', balance_minor=1000)
-    first = Account.objects.create(name='First')
-    second = Account.objects.create(name='Second')
+    source = open_account('Source', balance_minor=1000)
+    first = open_account('First')
+    second = open_account('Second')
     in_flight = threading.Event()
     commit = threading.Event()
 
@@ -151,11 +153,12 @@ def test_second_transfer_waits_for_the_first_and_is_then_refused():
     assert balances(source, first, second) == [400, 600, 0]
     assert total_money() == 1000
     assert Transfer.objects.count() == 1
+    assert accounts_out_of_balance() == []
 
 
 def test_twenty_concurrent_transfers_fund_exactly_ten():
-    source = Account.objects.create(name='Source', balance_minor=1000)
-    destination = Account.objects.create(name='Destination')
+    source = open_account('Source', balance_minor=1000)
+    destination = open_account('Destination')
     start = threading.Barrier(20, timeout=TIMEOUT)
 
     def transfer_when_all_are_ready():
@@ -172,11 +175,12 @@ def test_twenty_concurrent_transfers_fund_exactly_ten():
     assert balances(source, destination) == [0, 1000]
     assert Transfer.objects.count() == 10
     assert Transfer.objects.aggregate(total=Sum('amount_minor'))['total'] == 1000
+    assert accounts_out_of_balance() == []
 
 
 def test_opposite_transfers_wait_for_the_same_row_and_do_not_deadlock():
-    low = Account.objects.create(name='Low', balance_minor=1000)
-    high = Account.objects.create(name='High', balance_minor=1000)
+    low = open_account('Low', balance_minor=1000)
+    high = open_account('High', balance_minor=1000)
     assert low.pk < high.pk
     locked = threading.Event()
     release = threading.Event()

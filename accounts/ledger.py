@@ -1,0 +1,186 @@
+"""
+The ledger: the only code that inserts journal lines or changes a balance.
+
+An entry is posted in one transaction that locks every account it touches,
+checks the entry, updates the cached balances and inserts the entry and its
+lines. The database repeats the rules that matter (see migration 0010): an
+entry that does not balance cannot commit, and a posted entry cannot be
+changed.
+"""
+from collections import defaultdict, namedtuple
+
+from django.db import transaction
+from django.db.models import Q, Sum
+from django.db.models.functions import Coalesce
+from django.utils import timezone
+
+from accounts.errors import (
+    AccountNotFound,
+    EntryAlreadyReversed,
+    EntryNotFound,
+    InsufficientFunds,
+    InvalidEntry,
+    UnbalancedEntry,
+)
+from accounts.models import Account, JournalEntry, JournalLine
+
+Line = namedtuple('Line', 'account_id debit_minor credit_minor')
+
+
+def debit(account_id, amount_minor):
+    return Line(account_id, amount_minor, 0)
+
+
+def credit(account_id, amount_minor):
+    return Line(account_id, 0, amount_minor)
+
+
+def is_amount(value):
+    # bool is a subclass of int; True is not an amount.
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def checked(lines):
+    lines = [Line(*line) for line in lines]
+    if len(lines) < 2:
+        raise InvalidEntry('An entry needs at least two lines.')
+    for line in lines:
+        if not (is_amount(line.debit_minor) and is_amount(line.credit_minor)):
+            raise InvalidEntry('debit_minor and credit_minor must be non-negative integers.')
+        if (line.debit_minor > 0) == (line.credit_minor > 0):
+            raise InvalidEntry('Each line is a debit or a credit: exactly one side above zero.')
+    return lines
+
+
+def lock_accounts(account_ids):
+    """
+    Lock the accounts until the surrounding transaction ends and return them
+    by id. They are locked in primary-key order, so that two postings that
+    share accounts wait for the same first row instead of each holding one
+    and waiting for the other.
+    """
+    account_ids = sorted(set(account_ids))
+    locked = Account.objects.select_for_update().filter(pk__in=account_ids).order_by('pk')
+    accounts = {account.pk: account for account in locked}
+    for account_id in account_ids:
+        if account_id not in accounts:
+            raise AccountNotFound(account_id)
+    return accounts
+
+
+def post_entry(lines, memo, entry_date=None, reverses=None):
+    """
+    Post one balanced entry and return it. Either the entry, all its lines
+    and every balance change are committed, or nothing is.
+    """
+    lines = checked(lines)
+    with transaction.atomic():
+        accounts = lock_accounts(line.account_id for line in lines)
+        return post_to_locked_accounts(accounts, lines, memo, entry_date, reverses)
+
+
+def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=None):
+    """
+    The body of post_entry, for a caller that has already locked `accounts`
+    (with lock_accounts, in this transaction) to check a rule of its own.
+    """
+    lines = checked(lines)
+    debits = defaultdict(int)
+    credits = defaultdict(int)
+    changes = defaultdict(int)
+    for line in lines:
+        account = accounts[line.account_id]
+        debits[account.currency] += line.debit_minor
+        credits[account.currency] += line.credit_minor
+        net_debit = line.debit_minor - line.credit_minor
+        changes[account.pk] += net_debit if account.is_debit_normal else -net_debit
+    if debits != credits:
+        raise UnbalancedEntry('Debits and credits must be equal in each currency.')
+
+    # Every balance is checked before anything is written.
+    for account_id, change in changes.items():
+        account = accounts[account_id]
+        account.balance_minor += change
+        if account.balance_minor < 0 and not account.may_go_negative:
+            raise InsufficientFunds(f'Account {account.pk} does not hold {-change}.')
+
+    for account_id, change in changes.items():
+        if change:
+            accounts[account_id].save(update_fields=['balance_minor', 'updated_at'])
+    entry = JournalEntry.objects.create(
+        entry_date=entry_date or timezone.localdate(),
+        memo=memo,
+        reverses=reverses,
+    )
+    JournalLine.objects.bulk_create(
+        JournalLine(
+            entry=entry,
+            account_id=line.account_id,
+            debit_minor=line.debit_minor,
+            credit_minor=line.credit_minor,
+            currency=accounts[line.account_id].currency,
+        )
+        for line in lines
+    )
+    return entry
+
+
+def reverse_entry(entry_id, memo=None):
+    """
+    Post the entry that undoes `entry_id`: the same lines with debits and
+    credits swapped, linked to the original. An entry is reversed at most once.
+    """
+    with transaction.atomic():
+        # Locked so that two reversals of one entry run one after the other;
+        # the unique constraint on reverses_id would refuse the second anyway.
+        try:
+            entry = JournalEntry.objects.select_for_update().get(pk=entry_id)
+        except JournalEntry.DoesNotExist:
+            raise EntryNotFound(entry_id)
+        if JournalEntry.objects.filter(reverses=entry).exists():
+            raise EntryAlreadyReversed(f'Journal entry {entry_id} has already been reversed.')
+        lines = [
+            Line(line.account_id, line.credit_minor, line.debit_minor)
+            for line in entry.lines.order_by('pk')
+        ]
+        return post_entry(lines, memo or f'Reversal of entry {entry.pk}: {entry.memo}', reverses=entry)
+
+
+def with_line_totals(accounts, as_of=None):
+    on_or_before = Q(lines__entry__entry_date__lte=as_of) if as_of else None
+    return accounts.annotate(
+        debit_minor=Coalesce(Sum('lines__debit_minor', filter=on_or_before), 0),
+        credit_minor=Coalesce(Sum('lines__credit_minor', filter=on_or_before), 0),
+    )
+
+
+def trial_balance(as_of=None):
+    """
+    Total debits and credits per account, from the lines, in one query.
+    `as_of` keeps entries dated on or before that day.
+    """
+    accounts = list(with_line_totals(Account.objects.order_by('code', 'pk'), as_of))
+    totals = defaultdict(lambda: {'debit_minor': 0, 'credit_minor': 0})
+    for account in accounts:
+        totals[account.currency]['debit_minor'] += account.debit_minor
+        totals[account.currency]['credit_minor'] += account.credit_minor
+    return {
+        'as_of': as_of,
+        'accounts': accounts,
+        'totals': [{'currency': currency, **total} for currency, total in sorted(totals.items())],
+        'balanced': all(total['debit_minor'] == total['credit_minor'] for total in totals.values()),
+    }
+
+
+def balance_from_lines(account):
+    """The balance of an account annotated by with_line_totals, on its normal side."""
+    net_debit = account.debit_minor - account.credit_minor
+    return net_debit if account.is_debit_normal else -net_debit
+
+
+def accounts_out_of_balance():
+    """Accounts whose cached balance is not the sum of their lines. Empty when the ledger is sound."""
+    return [
+        account for account in with_line_totals(Account.objects.order_by('pk'))
+        if account.balance_minor != balance_from_lines(account)
+    ]

@@ -9,6 +9,8 @@ backfill = importlib.import_module('accounts.migrations.0005_backfill_balance_mi
 LEGACY = '0002_account_balance'  # the schema at tag v2021-prototype
 BACKFILL = '0005_backfill_balance_minor'
 CONTRACT = '0006_drop_float_balance_add_check'
+BEFORE_LEDGER = '0007_transfer'
+OPENING_BALANCES = '0009_opening_balances'
 
 
 @pytest.mark.parametrize('balance, balance_minor', [
@@ -35,11 +37,11 @@ def migrate_accounts():
     """Migrate the accounts app to a named migration and return its Account
     model as it was at that point. The latest schema is restored afterwards."""
 
-    def migrate(name):
+    def migrate(name, model='Account'):
         target = [('accounts', name)]
         MigrationExecutor(connection).migrate(target)
         state = MigrationExecutor(connection).loader.project_state(target)
-        return state.apps.get_model('accounts', 'Account')
+        return state.apps.get_model('accounts', model)
 
     yield migrate
 
@@ -84,3 +86,45 @@ def test_contract_stops_on_a_negative_2021_balance(migrate_accounts):
     overdrawn = Account.objects.get()
     assert (overdrawn.balance, overdrawn.balance_minor) == (-5.0, -500)
     overdrawn.delete()
+
+
+# The ledger: balances become opening entries
+
+@pytest.mark.django_db(transaction=True)
+def test_opening_balance_migration_preserves_every_balance(migrate_accounts):
+    Account = migrate_accounts(BEFORE_LEDGER)
+    held = {
+        Account.objects.create(name='Casper', balance_minor=100000).pk: 100000,
+        Account.objects.create(name='Basil', balance_minor=65025).pk: 65025,
+        Account.objects.create(name='Euros', balance_minor=5000, currency='EUR').pk: 5000,
+        Account.objects.create(name='Empty').pk: 0,
+    }
+
+    migrate_accounts(OPENING_BALANCES)
+    # Checked with the current code, which is what will read these rows.
+    migrate_accounts('0010_journal_triggers')
+    from accounts import ledger
+    from accounts.models import Account, JournalEntry
+
+    assert {pk: Account.objects.get(pk=pk).balance_minor for pk in held} == held
+    assert ledger.accounts_out_of_balance() == []
+    assert ledger.trial_balance()['totals'] == [
+        {'currency': 'EUR', 'debit_minor': 5000, 'credit_minor': 5000},
+        {'currency': 'USD', 'debit_minor': 165025, 'credit_minor': 165025},
+    ]
+    # One entry per account that held money; the empty account has no history.
+    assert JournalEntry.objects.count() == 3
+    assert set(JournalEntry.objects.values_list('memo', flat=True)) == {'Opening balance'}
+    equity = Account.objects.filter(type='equity').order_by('code')
+    assert list(equity.values_list('code', 'balance_minor')) == [('OPENING-EUR', 5000), ('OPENING-USD', 165025)]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_opening_balance_migration_is_reversible(migrate_accounts):
+    Account = migrate_accounts(BEFORE_LEDGER)
+    casper = Account.objects.create(name='Casper', balance_minor=100000)
+    migrate_accounts('0010_journal_triggers')
+
+    Account = migrate_accounts(BEFORE_LEDGER)
+
+    assert list(Account.objects.values_list('pk', 'balance_minor')) == [(casper.pk, 100000)]
