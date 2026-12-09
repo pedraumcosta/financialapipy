@@ -2,6 +2,7 @@
 Bank feeds: importing a bank's lines for an account, and matching them to
 journal entries.
 """
+
 import datetime
 
 from django.db import connection, transaction
@@ -44,13 +45,16 @@ def import_bank_transactions(bank_account_id, lines):
             raise NotABankAccount(f'Account {account.pk} is a {account.type} account.')
 
         with connection.cursor() as cursor:
-            cursor.execute(INSERT_NEW_LINES, [
-                account.pk,
-                [line['external_id'] for line in lines],
-                [line['posted_on'] for line in lines],
-                [line['amount_minor'] for line in lines],
-                [line.get('description', '') for line in lines],
-            ])
+            cursor.execute(
+                INSERT_NEW_LINES,
+                [
+                    account.pk,
+                    [line['external_id'] for line in lines],
+                    [line['posted_on'] for line in lines],
+                    [line['amount_minor'] for line in lines],
+                    [line.get('description', '') for line in lines],
+                ],
+            )
             imported = [row[0] for row in cursor.fetchall()]
 
         if imported:
@@ -74,21 +78,27 @@ def match_bank_transactions(bank_account_id):
         # free entry and the second would fail on the unique constraint.
         advisory_lock(f'bank-match:{bank_account_id}')
         unmatched = BankTransaction.objects.filter(
-            bank_account_id=bank_account_id, matched_entry__isnull=True,
+            bank_account_id=bank_account_id,
+            matched_entry__isnull=True,
         ).order_by('posted_on', 'pk')
         for bank_line in unmatched:
             if bank_line.amount_minor > 0:
                 side = {'debit_minor': bank_line.amount_minor}
             else:
                 side = {'credit_minor': -bank_line.amount_minor}
-            journal_line = JournalLine.objects.filter(
-                account_id=bank_account_id,
-                entry__entry_date__range=(
-                    bank_line.posted_on - MATCH_WINDOW, bank_line.posted_on + MATCH_WINDOW,
-                ),
-                entry__bank_transaction__isnull=True,
-                **side,
-            ).order_by('entry__entry_date', 'entry_id').first()
+            journal_line = (
+                JournalLine.objects.filter(
+                    account_id=bank_account_id,
+                    entry__entry_date__range=(
+                        bank_line.posted_on - MATCH_WINDOW,
+                        bank_line.posted_on + MATCH_WINDOW,
+                    ),
+                    entry__bank_transaction__isnull=True,
+                    **side,
+                )
+                .order_by('entry__entry_date', 'entry_id')
+                .first()
+            )
             if journal_line:
                 bank_line.matched_entry_id = journal_line.entry_id
                 bank_line.save(update_fields=['matched_entry'])

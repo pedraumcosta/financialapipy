@@ -20,11 +20,15 @@ TIMEOUT = 10
 
 def post_transfer(client, from_account, to_account, amount_minor, key=None):
     headers = {'Idempotency-Key': key} if key is not None else {}
-    return client.post(reverse('transfer-list'), {
-        'from_account': from_account.pk,
-        'to_account': to_account.pk,
-        'amount_minor': amount_minor,
-    }, headers=headers)
+    return client.post(
+        reverse('transfer-list'),
+        {
+            'from_account': from_account.pk,
+            'to_account': to_account.pk,
+            'amount_minor': amount_minor,
+        },
+        headers=headers,
+    )
 
 
 def balance_of(account):
@@ -68,7 +72,9 @@ def test_same_key_on_another_endpoint_is_422(api_client, casper, basil):
     post_transfer(api_client, casper, basil, 10000, key='order-42')
 
     response = api_client.post(
-        reverse('account-list'), {'name': 'New'}, headers={'Idempotency-Key': 'order-42'},
+        reverse('account-list'),
+        {'name': 'New'},
+        headers={'Idempotency-Key': 'order-42'},
     )
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
@@ -81,7 +87,9 @@ def test_the_order_of_the_fields_in_the_body_does_not_matter(api_client, casper,
     api_client.post(url, {'from_account': casper.pk, 'to_account': basil.pk, 'amount_minor': 1}, headers=headers)
 
     response = api_client.post(
-        url, {'amount_minor': 1, 'to_account': basil.pk, 'from_account': casper.pk}, headers=headers,
+        url,
+        {'amount_minor': 1, 'to_account': basil.pk, 'from_account': casper.pk},
+        headers=headers,
     )
 
     assert response.status_code == status.HTTP_201_CREATED
@@ -175,8 +183,8 @@ def test_opening_an_account_honours_the_key(api_client):
 
 # Concurrency: real transactions, one connection per request
 
-class Request(threading.Thread):
 
+class Request(threading.Thread):
     def __init__(self, user, *arguments, **keywords):
         super().__init__(daemon=True)
         self.user = user

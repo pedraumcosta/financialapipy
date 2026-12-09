@@ -38,13 +38,16 @@ def sent_tasks(monkeypatch):
 
 # Import
 
+
 def test_import_stores_the_lines(casper, sent_tasks):
     imported = bank.import_bank_transactions(casper.pk, FEED)
 
     assert sorted(imported) == ['bank-1', 'bank-2', 'bank-3']
     stored = BankTransaction.objects.order_by('external_id')
     assert list(stored.values_list('bank_account_id', 'external_id', 'amount_minor')) == [
-        (casper.pk, 'bank-1', -10000), (casper.pk, 'bank-2', 2500), (casper.pk, 'bank-3', -99),
+        (casper.pk, 'bank-1', -10000),
+        (casper.pk, 'bank-2', 2500),
+        (casper.pk, 'bank-3', -99),
     ]
 
 
@@ -81,7 +84,10 @@ def test_the_banks_id_is_unique_per_bank_account_only(casper, basil, sent_tasks)
     with pytest.raises(IntegrityError, match='bank_transaction_unique_per_account'):
         with transaction.atomic():
             BankTransaction.objects.create(
-                bank_account=casper, external_id='bank-1', posted_on=TODAY, amount_minor=1,
+                bank_account=casper,
+                external_id='bank-1',
+                posted_on=TODAY,
+                amount_minor=1,
             )
 
 
@@ -89,12 +95,13 @@ def test_import_refuses_an_unknown_account_and_one_that_is_not_an_asset(casper):
     loan = Account.objects.create(name='Loan', type='liability')
 
     with pytest.raises(AccountNotFound):
-        bank.import_bank_transactions(2 ** 40, FEED)
+        bank.import_bank_transactions(2**40, FEED)
     with pytest.raises(NotABankAccount):
         bank.import_bank_transactions(loan.pk, FEED)
 
 
 # The task is sent on commit
+
 
 def test_task_is_sent_once_the_import_commits(casper, sent_tasks, django_capture_on_commit_callbacks):
     with django_capture_on_commit_callbacks(execute=True):
@@ -127,14 +134,16 @@ def test_no_task_is_sent_when_nothing_was_new(casper, sent_tasks, django_capture
 
 # Matching
 
+
 def matches():
     return dict(BankTransaction.objects.values_list('external_id', 'matched_entry_id'))
 
 
 def test_the_task_matches_bank_lines_to_entries_by_amount_side_and_date(
-        casper, basil, django_capture_on_commit_callbacks):
-    out = transfer(casper.pk, basil.pk, 10000).entry       # money out of Casper
-    back = transfer(basil.pk, casper.pk, 2500).entry       # money in
+    casper, basil, django_capture_on_commit_callbacks
+):
+    out = transfer(casper.pk, basil.pk, 10000).entry  # money out of Casper
+    back = transfer(basil.pk, casper.pk, 2500).entry  # money in
 
     # The task runs in process here, after the commit, as a worker would.
     with django_capture_on_commit_callbacks(execute=True):
@@ -146,11 +155,13 @@ def test_the_task_matches_bank_lines_to_entries_by_amount_side_and_date(
 def test_matching_ignores_entries_outside_the_date_window(casper, basil):
     fees = Account.objects.create(name='Fees', type='expense')
     old = ledger.post_entry(
-        [debit(fees.pk, 300), credit(casper.pk, 300)], memo='Fee',
+        [debit(fees.pk, 300), credit(casper.pk, 300)],
+        memo='Fee',
         entry_date=TODAY - datetime.timedelta(days=4),
     )
     near = ledger.post_entry(
-        [debit(fees.pk, 300), credit(casper.pk, 300)], memo='Fee',
+        [debit(fees.pk, 300), credit(casper.pk, 300)],
+        memo='Fee',
         entry_date=TODAY - datetime.timedelta(days=3),
     )
     BankTransaction.objects.create(bank_account=casper, external_id='fee', posted_on=TODAY, amount_minor=-300)
@@ -165,7 +176,10 @@ def test_an_entry_explains_at_most_one_bank_line(casper, basil):
     entry = transfer(casper.pk, basil.pk, 500).entry
     for external_id in ('first', 'second'):
         BankTransaction.objects.create(
-            bank_account=casper, external_id=external_id, posted_on=TODAY, amount_minor=-500,
+            bank_account=casper,
+            external_id=external_id,
+            posted_on=TODAY,
+            amount_minor=-500,
         )
 
     assert bank.match_bank_transactions(casper.pk) == 1
@@ -177,14 +191,13 @@ def test_an_entry_explains_at_most_one_bank_line(casper, basil):
 
 # The endpoint
 
+
 def import_url(account):
     return reverse('account-bank-transactions', kwargs={'pk': account.pk})
 
 
 def test_import_endpoint_reports_new_lines_and_duplicates(api_client, casper):
-    payload = {'transactions': [
-        {**item, 'posted_on': item['posted_on'].isoformat()} for item in FEED
-    ]}
+    payload = {'transactions': [{**item, 'posted_on': item['posted_on'].isoformat()} for item in FEED]}
 
     first = api_client.post(import_url(casper), payload)
     second = api_client.post(import_url(casper), payload)
@@ -194,14 +207,17 @@ def test_import_endpoint_reports_new_lines_and_duplicates(api_client, casper):
     assert second.data == {'received': 3, 'imported': 0, 'duplicates': 3}
 
 
-@pytest.mark.parametrize('payload', [
-    {},
-    {'transactions': []},
-    {'transactions': [{'external_id': 'a', 'posted_on': '2026-12-09'}]},
-    {'transactions': [{'external_id': 'a', 'posted_on': '2026-12-09', 'amount_minor': 0}]},
-    {'transactions': [{'external_id': '', 'posted_on': '2026-12-09', 'amount_minor': 5}]},
-    {'transactions': [{'external_id': 'a', 'posted_on': 'today', 'amount_minor': 5}]},
-])
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {},
+        {'transactions': []},
+        {'transactions': [{'external_id': 'a', 'posted_on': '2026-12-09'}]},
+        {'transactions': [{'external_id': 'a', 'posted_on': '2026-12-09', 'amount_minor': 0}]},
+        {'transactions': [{'external_id': '', 'posted_on': '2026-12-09', 'amount_minor': 5}]},
+        {'transactions': [{'external_id': 'a', 'posted_on': 'today', 'amount_minor': 5}]},
+    ],
+)
 def test_import_endpoint_refuses_a_malformed_body(api_client, casper, payload):
     response = api_client.post(import_url(casper), payload)
 
@@ -216,5 +232,5 @@ def test_import_endpoint_refusals(api_client, casper):
     response = api_client.post(import_url(loan), payload)
     assert (response.status_code, response.data['code']) == (422, 'not_a_bank_account')
 
-    response = api_client.post(reverse('account-bank-transactions', kwargs={'pk': 2 ** 40}), payload)
+    response = api_client.post(reverse('account-bank-transactions', kwargs={'pk': 2**40}), payload)
     assert (response.status_code, response.data['code']) == (404, 'account_not_found')

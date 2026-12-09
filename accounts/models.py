@@ -5,9 +5,7 @@ from django.db import models
 from django.db.models import F, Func, Q
 from django.db.models.functions import Upper
 
-validate_currency_code = RegexValidator(
-    r'^[A-Z]{3}\Z', 'Enter a three-letter currency code, such as USD.'
-)
+validate_currency_code = RegexValidator(r'^[A-Z]{3}\Z', 'Enter a three-letter currency code, such as USD.')
 
 
 class AccountType(models.TextChoices):
@@ -23,7 +21,6 @@ DEBIT_NORMAL = frozenset({AccountType.ASSET, AccountType.EXPENSE})
 
 
 class AccountManager(models.Manager):
-
     def find_by_name(self, name):
         return self.filter(name=name)
 
@@ -38,6 +35,7 @@ class Account(models.Model):
     for an asset or an expense, credits less debits for the rest. Only an
     equity account may go below zero (a deficit).
     """
+
     # Optional. PostgreSQL's UNIQUE allows any number of NULLs.
     code = models.CharField(max_length=32, unique=True, null=True, blank=True)
     name = models.CharField(max_length=255)
@@ -76,12 +74,17 @@ class JournalEntry(models.Model):
     deleted (a trigger refuses both); a mistake is corrected by posting
     another entry that reverses this one.
     """
+
     entry_date = models.DateField()
     posted_at = models.DateTimeField(auto_now_add=True)
     memo = models.TextField()
     # One-to-one, so the database lets an entry be reversed at most once.
     reverses = models.OneToOneField(
-        'self', null=True, blank=True, on_delete=models.PROTECT, related_name='reversed_by',
+        'self',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='reversed_by',
     )
     # The transaction that posted the entry. A trigger lets lines be inserted
     # only by that transaction, which closes the entry when it commits.
@@ -89,7 +92,11 @@ class JournalEntry(models.Model):
     # runs for no user. PROTECT, not SET_NULL: clearing it would be an UPDATE
     # of a posted entry, which the journal refuses.
     posted_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name='+',
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='+',
     )
     posted_txid = models.BigIntegerField(
         db_default=Func(function='txid_current', output_field=models.BigIntegerField()),
@@ -123,6 +130,7 @@ class JournalLine(models.Model):
     """
     One side of an entry on one account: a debit or a credit, never both.
     """
+
     entry = models.ForeignKey(JournalEntry, on_delete=models.PROTECT, related_name='lines')
     account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='lines')
     debit_minor = models.BigIntegerField(default=0)
@@ -150,6 +158,7 @@ class Transfer(models.Model):
     The business record of one transfer: who paid whom, how much and when.
     The money itself moves in the journal entry it owns.
     """
+
     from_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='outgoing_transfers')
     to_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='incoming_transfers')
     amount_minor = models.BigIntegerField()
@@ -158,7 +167,11 @@ class Transfer(models.Model):
     # NULL only on transfers made before the ledger existed; their effect is
     # inside the opening-balance entries.
     entry = models.OneToOneField(
-        JournalEntry, null=True, blank=True, on_delete=models.PROTECT, related_name='transfer',
+        JournalEntry,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='transfer',
     )
 
     class Meta:
@@ -180,6 +193,7 @@ class BankTransaction(models.Model):
     The pair (bank account, the bank's own id) is unique, so a feed that is
     delivered twice is stored once.
     """
+
     bank_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='bank_transactions')
     external_id = models.CharField(max_length=255)
     posted_on = models.DateField()
@@ -189,7 +203,11 @@ class BankTransaction(models.Model):
     # The journal entry this bank line was matched to. One-to-one, so an
     # entry explains at most one bank line.
     matched_entry = models.OneToOneField(
-        JournalEntry, null=True, blank=True, on_delete=models.PROTECT, related_name='bank_transaction',
+        JournalEntry,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='bank_transaction',
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -213,6 +231,7 @@ class IdempotencyKey(models.Model):
     It is written in the transaction that did the work, so the key exists if
     and only if the work was committed.
     """
+
     # A key belongs to the user who sent it: two users may use the same key,
     # and neither can replay the other's response.
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')

@@ -28,12 +28,14 @@ from accounts.serializers import (
 )
 from accounts.usecases import AccountNotFound, EntryNotFound, delete_account, open_account, transfer
 
-
 # What the generated OpenAPI description says beyond what DRF can infer.
 IDEMPOTENCY_KEY = OpenApiParameter(
-    'Idempotency-Key', str, OpenApiParameter.HEADER, required=False,
+    'Idempotency-Key',
+    str,
+    OpenApiParameter.HEADER,
+    required=False,
     description='Names this request. Repeating it with the same key takes effect once; '
-                'the repeat gets the stored response with Idempotent-Replayed: true.',
+    'the repeat gets the stored response with Idempotent-Replayed: true.',
 )
 ID = OpenApiParameter('id', int, OpenApiParameter.PATH)
 REFUSED = {404: ErrorSerializer, 409: ErrorSerializer, 422: ErrorSerializer}
@@ -53,17 +55,23 @@ def validated(serializer_class, data):
 @extend_schema_view(
     list=extend_schema(summary='List accounts, oldest first'),
     create=extend_schema(
-        summary='Open an account', parameters=[IDEMPOTENCY_KEY],
+        summary='Open an account',
+        parameters=[IDEMPOTENCY_KEY],
         description='An opening balance is posted as a journal entry against OPENING-<currency>.',
         responses={201: AccountSerializer, **REFUSED},
     ),
-    retrieve=extend_schema(summary='Read an account', parameters=[ID], responses={200: AccountSerializer, 404: ErrorSerializer}),
+    retrieve=extend_schema(
+        summary='Read an account', parameters=[ID], responses={200: AccountSerializer, 404: ErrorSerializer}
+    ),
     update=extend_schema(
-        summary='Rename an account', parameters=[ID], request=AccountUpdateSerializer,
+        summary='Rename an account',
+        parameters=[ID],
+        request=AccountUpdateSerializer,
         responses={200: AccountUpdateSerializer, 404: ErrorSerializer},
     ),
     destroy=extend_schema(
-        summary='Delete an account that is empty and has no history', parameters=[ID],
+        summary='Delete an account that is empty and has no history',
+        parameters=[ID],
         responses={204: None, 404: ErrorSerializer, 409: ErrorSerializer},
     ),
 )
@@ -73,6 +81,7 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
     does not use DRF's create and destroy mixins, because opening an account
     may post an entry and deleting one has rules.
     """
+
     queryset = Account.objects.all()
     serializer_class = AccountSerializer
     pagination_class = OldestFirst
@@ -107,13 +116,16 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(
-        methods=['get'], summary='List the bank lines of an account, newest first',
+        methods=['get'],
+        summary='List the bank lines of an account, newest first',
         parameters=[ID, BankTransactionQuerySerializer],
         responses={200: BankTransactionSerializer(many=True), 404: ErrorSerializer},
     )
     @extend_schema(
-        methods=['post'], summary='Import a bank feed; lines already stored are skipped',
-        parameters=[ID], request=BankImportSerializer,
+        methods=['post'],
+        summary='Import a bank feed; lines already stored are skipped',
+        parameters=[ID],
+        request=BankImportSerializer,
         responses={200: BankImportResultSerializer, 404: ErrorSerializer, 422: ErrorSerializer},
     )
     @action(detail=True, methods=['get', 'post'], url_path='bank-transactions')
@@ -123,11 +135,13 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
             # The bank's own id for each line is the key.
             lines = validated(BankImportSerializer, request.data)['transactions']
             imported = bank.import_bank_transactions(pk, lines)
-            return Response({
-                'received': len(lines),
-                'imported': len(imported),
-                'duplicates': len(lines) - len(imported),
-            })
+            return Response(
+                {
+                    'received': len(lines),
+                    'imported': len(imported),
+                    'duplicates': len(lines) - len(imported),
+                }
+            )
 
         matched = validated(BankTransactionQuerySerializer, request.query_params)['matched']
         lines = BankTransaction.objects.filter(bank_account=self.get_account())
@@ -142,8 +156,10 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
     list=extend_schema(summary='List transfers, newest first'),
     retrieve=extend_schema(summary='Read a transfer', parameters=[ID]),
     create=extend_schema(
-        summary='Move money between two asset accounts', parameters=[IDEMPOTENCY_KEY],
-        request=TransferRequestSerializer, responses={201: TransferSerializer, **REFUSED},
+        summary='Move money between two asset accounts',
+        parameters=[IDEMPOTENCY_KEY],
+        request=TransferRequestSerializer,
+        responses={201: TransferSerializer, **REFUSED},
     ),
 )
 class TransferViewSet(IntegerIds, mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
@@ -161,19 +177,24 @@ class TransferViewSet(IntegerIds, mixins.ListModelMixin, mixins.RetrieveModelMix
 
 @extend_schema_view(
     list=extend_schema(
-        summary='List and search journal entries, newest first', parameters=[EntrySearchSerializer],
+        summary='List and search journal entries, newest first',
+        parameters=[EntrySearchSerializer],
         responses={200: JournalEntrySerializer(many=True)},
     ),
     retrieve=extend_schema(
-        summary='Read an entry with its lines', parameters=[ID],
+        summary='Read an entry with its lines',
+        parameters=[ID],
         responses={200: JournalEntrySerializer, 404: ErrorSerializer},
     ),
     create=extend_schema(
-        summary='Post a balanced entry', parameters=[IDEMPOTENCY_KEY],
-        request=EntryRequestSerializer, responses={201: JournalEntrySerializer, **REFUSED},
+        summary='Post a balanced entry',
+        parameters=[IDEMPOTENCY_KEY],
+        request=EntryRequestSerializer,
+        responses={201: JournalEntrySerializer, **REFUSED},
     ),
     reversal=extend_schema(
-        summary='Post the entry that undoes this one', parameters=[ID, IDEMPOTENCY_KEY],
+        summary='Post the entry that undoes this one',
+        parameters=[ID, IDEMPOTENCY_KEY],
         request=ReversalRequestSerializer,
         responses={201: JournalEntrySerializer, 404: ErrorSerializer, 409: ErrorSerializer},
     ),
@@ -184,6 +205,7 @@ class EntryViewSet(IntegerIds, viewsets.GenericViewSet):
     POST <id>/reversal posts the entry that undoes one. There is no PUT and
     no DELETE, and the database would refuse them.
     """
+
     serializer_class = JournalEntrySerializer
     pagination_class = NewestFirst
     permission_classes = [CanPost]
@@ -227,7 +249,8 @@ class EntryViewSet(IntegerIds, viewsets.GenericViewSet):
 
 
 @extend_schema(
-    summary='Total debits and credits per account', parameters=[TrialBalanceQuerySerializer],
+    summary='Total debits and credits per account',
+    parameters=[TrialBalanceQuerySerializer],
     responses={200: TrialBalanceSerializer},
 )
 @api_view(['GET'])

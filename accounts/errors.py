@@ -1,5 +1,6 @@
 class DomainError(Exception):
     """A business rule refused the request. `code` names the rule for API clients."""
+
     code = 'domain_error'
 
 
@@ -67,4 +68,5 @@ class BalanceLimitExceeded(DomainError):
 
 class Busy(DomainError):
     """Another request holds a lock this one needs, and has held it for longer than the lock timeout."""
+
     code = 'busy'

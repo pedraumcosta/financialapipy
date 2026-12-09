@@ -12,7 +12,7 @@ from accounts.usecases import (
 
 pytestmark = pytest.mark.django_db
 
-UNKNOWN = 2 ** 40  # an id no account has
+UNKNOWN = 2**40  # an id no account has
 
 
 def balances(*accounts):

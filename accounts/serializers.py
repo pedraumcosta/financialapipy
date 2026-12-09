@@ -79,8 +79,16 @@ class BankImportSerializer(serializers.Serializer):
 class BankTransactionSerializer(serializers.ModelSerializer):
     class Meta:
         model = BankTransaction
-        fields = ('id', 'bank_account', 'external_id', 'posted_on', 'amount_minor', 'description',
-                  'matched_entry', 'created_at')
+        fields = (
+            'id',
+            'bank_account',
+            'external_id',
+            'posted_on',
+            'amount_minor',
+            'description',
+            'matched_entry',
+            'created_at',
+        )
 
 
 class BankTransactionQuerySerializer(serializers.Serializer):
@@ -128,6 +136,7 @@ class EntrySearchSerializer(serializers.Serializer):
     """
     The filters of GET /api/v1/entries. All optional, combined with AND.
     """
+
     # Three characters is one trigram: shorter patterns cannot use the index.
     q = serializers.CharField(required=False, min_length=3, max_length=200)
     account = serializers.IntegerField(required=False)
@@ -152,5 +161,6 @@ class BankImportResultSerializer(serializers.Serializer):
 
 class ErrorSerializer(serializers.Serializer):
     """A request that a business rule refused."""
+
     code = serializers.CharField()
     detail = serializers.CharField()

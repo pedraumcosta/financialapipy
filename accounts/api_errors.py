@@ -6,6 +6,7 @@ a request that was understood and then refused by a business rule: 409 when
 the refusal comes from the current state of an account or an entry, 422
 when the request is wrong whatever that state is.
 """
+
 from django.db import OperationalError
 from rest_framework import status
 from rest_framework.response import Response

@@ -7,6 +7,7 @@ lines. The database repeats the rules that matter (see migration 0010): an
 entry that does not balance cannot commit, and a posted entry cannot be
 changed.
 """
+
 from collections import defaultdict, namedtuple
 
 from django.db import transaction
@@ -30,7 +31,7 @@ Line = namedtuple('Line', 'account_id debit_minor credit_minor')
 # The largest value a PostgreSQL bigint holds: about 92 quadrillion in major
 # units of a two-decimal currency. Refused here, by name, before the database
 # refuses it with an error that would reach the client as a 500.
-MAX_MINOR = 2 ** 63 - 1
+MAX_MINOR = 2**63 - 1
 
 
 def debit(account_id, amount_minor):
@@ -52,9 +53,7 @@ def checked(lines):
         raise InvalidEntry('An entry needs at least two lines.')
     for line in lines:
         if not (is_amount(line.debit_minor) and is_amount(line.credit_minor)):
-            raise InvalidEntry(
-                f'debit_minor and credit_minor must be integers between 0 and {MAX_MINOR}.'
-            )
+            raise InvalidEntry(f'debit_minor and credit_minor must be integers between 0 and {MAX_MINOR}.')
         if (line.debit_minor > 0) == (line.credit_minor > 0):
             raise InvalidEntry('Each line is a debit or a credit: exactly one side above zero.')
     return lines
@@ -154,12 +153,12 @@ def reverse_entry(entry_id, memo=None, posted_by=None):
             raise EntryNotFound(entry_id)
         if JournalEntry.objects.filter(reverses=entry).exists():
             raise EntryAlreadyReversed(f'Journal entry {entry_id} has already been reversed.')
-        lines = [
-            Line(line.account_id, line.credit_minor, line.debit_minor)
-            for line in entry.lines.order_by('pk')
-        ]
+        lines = [Line(line.account_id, line.credit_minor, line.debit_minor) for line in entry.lines.order_by('pk')]
         return post_entry(
-            lines, memo or f'Reversal of entry {entry.pk}: {entry.memo}', reverses=entry, posted_by=posted_by,
+            lines,
+            memo or f'Reversal of entry {entry.pk}: {entry.memo}',
+            reverses=entry,
+            posted_by=posted_by,
         )
 
 
@@ -198,6 +197,7 @@ def balance_from_lines(account):
 def accounts_out_of_balance():
     """Accounts whose cached balance is not the sum of their lines. Empty when the ledger is sound."""
     return [
-        account for account in with_line_totals(Account.objects.order_by('pk'))
+        account
+        for account in with_line_totals(Account.objects.order_by('pk'))
         if account.balance_minor != balance_from_lines(account)
     ]
