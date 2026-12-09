@@ -1,18 +1,38 @@
 from rest_framework import serializers
 
-from accounts.models import Account, AccountingPeriod, BankTransaction, JournalEntry, JournalLine, Transfer
+from accounts.models import (
+    Account,
+    AccountingPeriod,
+    BankTransaction,
+    DraftEntry,
+    DraftLine,
+    JournalEntry,
+    JournalLine,
+    Transfer,
+)
 
 
 class AccountSerializer(serializers.ModelSerializer):
     class Meta:
         model = Account
-        fields = ('id', 'code', 'name', 'type', 'balance_minor', 'currency', 'closed_at', 'created_at', 'updated_at')
-        read_only_fields = ('closed_at',)
+        fields = (
+            'id',
+            'code',
+            'name',
+            'type',
+            'balance_minor',
+            'currency',
+            'restricted',
+            'closed_at',
+            'created_at',
+            'updated_at',
+        )
+        read_only_fields = ('restricted', 'closed_at')
 
 
 class AccountUpdateSerializer(AccountSerializer):
     class Meta(AccountSerializer.Meta):
-        read_only_fields = ('code', 'type', 'balance_minor', 'currency', 'closed_at')
+        read_only_fields = ('code', 'type', 'balance_minor', 'currency', 'restricted', 'closed_at')
 
     def update(self, instance, validated_data):
         instance.name = validated_data['name']
@@ -108,7 +128,17 @@ class JournalEntrySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = JournalEntry
-        fields = ('id', 'entry_date', 'memo', 'posted_at', 'posted_by', 'reverses', 'reversed_by', 'lines')
+        fields = (
+            'id',
+            'entry_date',
+            'memo',
+            'posted_at',
+            'posted_by',
+            'prepared_by',
+            'reverses',
+            'reversed_by',
+            'lines',
+        )
         read_only_fields = fields
 
     def get_reversed_by(self, entry) -> int | None:
@@ -176,3 +206,49 @@ class PeriodSerializer(serializers.ModelSerializer):
 
 class PeriodCloseSerializer(serializers.Serializer):
     transfer_income = serializers.BooleanField(default=False)
+
+
+class DraftLineSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DraftLine
+        fields = ('account', 'debit_minor', 'credit_minor')
+
+
+class DraftEntrySerializer(serializers.ModelSerializer):
+    lines = DraftLineSerializer(many=True)
+
+    class Meta:
+        model = DraftEntry
+        fields = (
+            'id',
+            'status',
+            'memo',
+            'entry_date',
+            'lines',
+            'prepared_by',
+            'prepared_at',
+            'decided_by',
+            'decided_at',
+            'decision_note',
+            'entry',
+        )
+        read_only_fields = fields
+
+
+class DraftQuerySerializer(serializers.Serializer):
+    status = serializers.ChoiceField(choices=DraftEntry.Status.choices, required=False)
+
+
+class ApprovalSerializer(serializers.Serializer):
+    # Moves the entry to another date, when the draft's own is in a period that has closed.
+    entry_date = serializers.DateField(required=False)
+    note = serializers.CharField(max_length=2000, required=False, allow_blank=True, default='')
+
+
+class DecisionNoteSerializer(serializers.Serializer):
+    note = serializers.CharField(max_length=2000, required=False, allow_blank=True, default='')
+
+
+class AccountAccessSerializer(serializers.Serializer):
+    restricted = serializers.BooleanField()
+    users = serializers.ListField(child=serializers.IntegerField(), allow_empty=True, max_length=1000)

@@ -15,6 +15,7 @@ from django.db.models import Q, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from accounts.access import refuse_forbidden_accounts
 from accounts.errors import (
     AccountClosed,
     AccountNotFound,
@@ -90,7 +91,7 @@ def lock_accounts(account_ids):
 PERIODS_LOCK = 'accounting-periods'
 
 
-def post_entry(lines, memo, entry_date=None, reverses=None, posted_by=None):
+def post_entry(lines, memo, entry_date=None, reverses=None, posted_by=None, prepared_by=None, enforce_access=True):
     """
     Post one balanced entry and return it. Either the entry, all its lines
     and every balance change are committed, or nothing is.
@@ -98,10 +99,21 @@ def post_entry(lines, memo, entry_date=None, reverses=None, posted_by=None):
     lines = checked(lines)
     with transaction.atomic():
         accounts = lock_accounts(line.account_id for line in lines)
-        return post_to_locked_accounts(accounts, lines, memo, entry_date, reverses, posted_by)
+        return post_to_locked_accounts(
+            accounts, lines, memo, entry_date, reverses, posted_by, prepared_by, enforce_access
+        )
 
 
-def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=None, posted_by=None):
+def post_to_locked_accounts(
+    accounts,
+    lines,
+    memo,
+    entry_date=None,
+    reverses=None,
+    posted_by=None,
+    prepared_by=None,
+    enforce_access=True,
+):
     """
     The body of post_entry, for a caller that has already locked `accounts`
     (with lock_accounts, in this transaction) to check a rule of its own.
@@ -111,6 +123,8 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
     credits: defaultdict[str, int] = defaultdict(int)
     changes: defaultdict[int, int] = defaultdict(int)
     entry_date = entry_date or timezone.localdate()
+    if enforce_access:
+        refuse_forbidden_accounts(posted_by, [accounts[line.account_id] for line in lines])
     for line in lines:
         account = accounts[line.account_id]
         if account.closed_at:
@@ -140,6 +154,7 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
             memo=memo,
             reverses=reverses,
             posted_by=posted_by,
+            prepared_by=prepared_by,
         )
     except IntegrityError as error:
         # The database is the one check of the period: asking first from
@@ -162,7 +177,30 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
     return entry
 
 
-def reverse_entry(entry_id, memo=None, posted_by=None, entry_date=None):
+def check_draft(lines):
+    """
+    What can be said about an entry before it is posted: the lines are well
+    formed, the accounts exist and are open, and it balances. Whether the
+    money is there is only known at the moment of posting.
+    """
+    lines = checked(lines)
+    accounts = Account.objects.in_bulk({line.account_id for line in lines if is_amount(line.account_id)})
+    debits: defaultdict[str, int] = defaultdict(int)
+    credits: defaultdict[str, int] = defaultdict(int)
+    for line in lines:
+        account = accounts.get(line.account_id)
+        if account is None:
+            raise AccountNotFound(line.account_id)
+        if account.closed_at:
+            raise AccountClosed(f'Account {account.pk} is closed.')
+        debits[account.currency] += line.debit_minor
+        credits[account.currency] += line.credit_minor
+    if debits != credits:
+        raise UnbalancedEntry('Debits and credits must be equal in each currency.')
+    return lines, accounts
+
+
+def reverse_entry(entry_id, memo=None, posted_by=None, entry_date=None, enforce_access=True):
     """
     Post the entry that undoes `entry_id`: the same lines with debits and
     credits swapped, linked to the original. An entry is reversed at most once.
@@ -183,6 +221,7 @@ def reverse_entry(entry_id, memo=None, posted_by=None, entry_date=None):
             reverses=entry,
             posted_by=posted_by,
             entry_date=entry_date,
+            enforce_access=enforce_access,
         )
 
 

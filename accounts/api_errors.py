@@ -18,6 +18,13 @@ ERROR_STATUS = {
     errors.AccountNotFound: status.HTTP_404_NOT_FOUND,
     errors.EntryNotFound: status.HTTP_404_NOT_FOUND,
     errors.PeriodNotFound: status.HTTP_404_NOT_FOUND,
+    errors.DraftNotFound: status.HTTP_404_NOT_FOUND,
+    errors.DraftAlreadyDecided: status.HTTP_409_CONFLICT,
+    # Understood, and refused because of who is asking.
+    errors.SelfApproval: status.HTTP_403_FORBIDDEN,
+    errors.SelfReversal: status.HTTP_403_FORBIDDEN,
+    errors.NotThePreparer: status.HTTP_403_FORBIDDEN,
+    errors.AccountForbidden: status.HTTP_403_FORBIDDEN,
     errors.PeriodClosed: status.HTTP_409_CONFLICT,
     errors.PeriodAlreadyClosed: status.HTTP_409_CONFLICT,
     errors.PeriodNotClosed: status.HTTP_409_CONFLICT,

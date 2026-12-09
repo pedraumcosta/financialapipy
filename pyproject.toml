@@ -34,6 +34,8 @@ files = [
     "accounts/search.py",
     "accounts/idempotency.py",
     "accounts/periods.py",
+    "accounts/approvals.py",
+    "accounts/access.py",
 ]
 check_untyped_defs = true
 warn_unused_ignores = true

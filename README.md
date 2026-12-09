@@ -21,7 +21,7 @@ Questions: `pcosta@gmail.com`.
 | The secret key was in the repository. Django 1.11 had been out of support since 2020. | Settings from the environment; the app refuses to start without a key. Python 3.12, Django 5.2 LTS, PostgreSQL 16. | `financial_services/settings.py` |
 | No CI, no container, tests on Django's runner. | 215 tests on pytest; CI runs lint, the formatter, a type check of the service layer, the deployment checklist with warnings as errors, a validation of the generated OpenAPI description, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
 
-What it still is not: a product. There is no multi-entity or multi-currency consolidation, no approval workflow, and no receivables or payables. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
+What it still is not: a product. There is no multi-entity or multi-currency consolidation, and no receivables or payables. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
 
 ## Run it
 
@@ -95,8 +95,13 @@ Any authenticated user may read. Writing needs a Django permission, granted to a
 | `accounts.post_entries` | Open, rename and delete accounts; post entries and transfers; import bank feeds |
 | `accounts.reverse_entries` | Reverse a posted entry |
 | `accounts.close_periods` | Create, close and reopen accounting periods |
+| `accounts.prepare_entries` | Prepare draft entries, which post nothing |
+| `accounts.approve_entries` | Approve or reject drafts prepared by someone else |
+| `accounts.manage_account_access` | Restrict an account and choose who may post to it |
 
-A superuser has all three. No credentials is 401; a user without the permission is 403.
+A superuser has all of them. `post_entries` posts without an approval; to make approval mandatory, grant `prepare_entries` and `approve_entries` and withhold it.
+
+Two rules hold whatever permissions a user has: nobody approves a draft they prepared, and nobody reverses an entry they posted or prepared (403 `self_approval`, `self_reversal`). No credentials is 401; a user without the permission is 403.
 
 ### Endpoints
 A trailing slash is optional on every path.
@@ -117,6 +122,11 @@ A trailing slash is optional on every path.
 | POST | `/api/v1/entries` | `memo`, `lines` (each `account` and `debit_minor` or `credit_minor`), optional `entry_date` | 201, the entry | 400, 404, 409, 422 |
 | POST | `/api/v1/entries/<id>/reversal` | optional `memo` | 201, the reversing entry | 404, 409 |
 | POST | `/api/v1/accounts/<id>/close`, `/reopen` | | 200, the account | 404, 409 |
+| GET | `/api/v1/drafts`, `/api/v1/drafts/<id>` | optional query `status` | 200 | 404 |
+| POST | `/api/v1/drafts` | as for an entry | 201, the draft | 400, 403, 404, 422 |
+| POST | `/api/v1/drafts/<id>/approve` | optional `entry_date`, `note` | 200, the draft, with the posted `entry` | 403, 404, 409 |
+| POST | `/api/v1/drafts/<id>/reject`, `/withdraw` | optional `note` | 200, the draft | 403, 404, 409 |
+| GET, PUT | `/api/v1/accounts/<id>/access` | `restricted`, `users` | 200 | 404 |
 | GET | `/api/v1/periods`, `/api/v1/periods/<id>` | | 200 | 404 |
 | POST | `/api/v1/periods` | `name`, `start_date`, `end_date` | 201, the period | 400, 409, 422 |
 | POST | `/api/v1/periods/<id>/close` | optional `transfer_income` (default false) | 200, the period | 404, 409 |
@@ -162,6 +172,18 @@ curl -X POST http://localhost:8000/api/v1/entries \
 `posted_by` is the id of the user who posted an entry; it is `null` on entries made by a migration. 
 
 `POST /api/v1/entries/4/reversal` posts the same lines with the sides swapped. The new entry has `"reverses": 4`, and entry 4 then shows the new id in `reversed_by`. An entry is reversed at most once.
+
+### Drafts and approval
+A draft is an entry that is not in the journal: it moves nothing and shows in no balance. One user prepares it and another approves it, and the approval is what posts it.
+```
+curl -X POST http://localhost:8000/api/v1/drafts \
+     -H 'Authorization: Token <preparer token>' -H 'Content-Type: application/json' \
+     -d '{"memo": "Supplier payment", "lines": [{"account": 2, "debit_minor": 10000}, {"account": 1, "credit_minor": 10000}]}'
+curl -X POST http://localhost:8000/api/v1/drafts/1/approve -H 'Authorization: Token <approver token>'
+```
+`GET /api/v1/drafts?status=pending` is the approver's queue. The ledger's rules are checked at the approval, against the accounts as they are then, so a draft can be refused for a balance that fell or a period that closed while it waited; it then stays pending. For a closed period the approver can send another `entry_date`. The posted entry has `posted_by` (the approver) and `prepared_by`. The design is in [docs/adr/0005-approvals-and-separation-of-duties.md](docs/adr/0005-approvals-and-separation-of-duties.md).
+
+An account can be restricted to named users with `PUT /api/v1/accounts/<id>/access` and `{"restricted": true, "users": [3, 4]}`. Anyone else who posts a line to it, by any route, gets 403 `account_forbidden`.
 
 ### Periods and the close
 A period is a span of dates. While it is open, entries can be dated inside it. Once it is closed they cannot: the API answers 409 `period_closed`, and the database refuses the row whatever wrote it. Days that belong to no period are open.
@@ -224,6 +246,10 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 409 | `insufficient_funds` | The entry would take an account below zero. |
 | 409 | `account_not_empty`, `account_has_history` | The account cannot be deleted in its current state. |
 | 409 | `entry_already_reversed` | The entry has a reversal already. |
+| 403 | `self_approval`, `self_reversal`, `not_the_preparer` | The request is refused because of who is making it. |
+| 403 | `account_forbidden` | A line names a restricted account the user may not post to. |
+| 404 | `draft_not_found` | The draft does not exist. |
+| 409 | `draft_already_decided` | The draft was already approved, rejected or withdrawn. |
 | 409 | `period_closed` | The entry is dated inside a closed accounting period. |
 | 409 | `period_already_closed`, `period_not_closed`, `period_overlaps` | The period cannot be closed, reopened or created as asked. |
 | 409 | `account_closed` | A line names an account that has been closed. |
@@ -252,7 +278,7 @@ The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 ## Limitations
 - Periods exist, but there is no fiscal calendar, and a close only locks: it does not check that the period reconciles.
 - One set of books. No entities, no tenants, no consolidation; a transfer between currencies is refused.
-- Permissions are global: a user who may post may post to every account. There is no approval step, and nothing stops the user who posted an entry from reversing it if they hold both permissions.
+- Approval is one step by one person: no chains, no amount thresholds. Account restrictions cover posting, not reading.
 - Without an `Idempotency-Key`, a request that is sent twice is executed twice.
 - Accounts are identified by their database primary key.
 - No metrics, tracing or error reporting; logs go to the standard streams.
