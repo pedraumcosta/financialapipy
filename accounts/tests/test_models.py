@@ -34,7 +34,7 @@ def test_database_refuses_a_negative_balance():
     account = Account.objects.create(name='Casper', balance_minor=100)
 
     # update() skips model validation, so only the constraint can refuse this.
-    with pytest.raises(IntegrityError, match='account_balance_minor_non_negative'):
+    with pytest.raises(IntegrityError, match='account_balance_within_overdraft_limit'):
         with transaction.atomic():
             Account.objects.filter(pk=account.pk).update(balance_minor=F('balance_minor') - 101)
 

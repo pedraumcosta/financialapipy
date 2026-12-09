@@ -102,6 +102,7 @@ from accounts.usecases import (
     open_account,
     reopen_account,
     transfer,
+    update_account,
 )
 
 # What the generated OpenAPI description says beyond what DRF can infer.
@@ -140,10 +141,10 @@ def validated(serializer_class, data):
         summary='Read an account', parameters=[ID], responses={200: AccountSerializer, 404: ErrorSerializer}
     ),
     update=extend_schema(
-        summary='Rename an account',
+        summary='Rename an account or change its overdraft limit',
         parameters=[ID],
         request=AccountUpdateSerializer,
-        responses={200: AccountUpdateSerializer, 404: ErrorSerializer},
+        responses={200: AccountSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
     ),
     destroy=extend_schema(
         summary='Delete an account that is empty and has no history',
@@ -171,6 +172,10 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
 
     def list(self, request):
         page = self.paginate_queryset(self.get_queryset())
+        # One query for the balances that are not kept on the row, not one per account.
+        derived = ledger.balances_of([account for account in page if account.balance_derived])
+        for account in page:
+            account.derived_balance = derived.get(account.pk)
         return self.get_paginated_response(AccountSerializer(page, many=True).data)
 
     @idempotent
@@ -184,10 +189,8 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
         return Response(AccountSerializer(self.get_account()).data)
 
     def update(self, request, pk):
-        serializer = AccountUpdateSerializer(self.get_account(), data=request.data)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
-        return Response(serializer.data)
+        account = update_account(pk, **validated(AccountUpdateSerializer, request.data))
+        return Response(AccountSerializer(account).data)
 
     def destroy(self, request, pk):
         delete_account(pk)

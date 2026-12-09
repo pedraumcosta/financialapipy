@@ -9,7 +9,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from accounts import views
+from accounts import ledger, views
 from accounts.models import Account, IdempotencyKey, JournalEntry, Transfer
 from accounts.tests.conftest import client_for, make_user
 
@@ -178,7 +178,7 @@ def test_opening_an_account_honours_the_key(api_client):
 
     assert second.json() == first.json()
     assert Account.objects.filter(name='Baptist').count() == 1
-    assert Account.objects.get(code='OPENING-USD').balance_minor == 40000
+    assert ledger.balance_of(Account.objects.get(code='OPENING-USD')) == 40000
 
 
 # Concurrency: real transactions, one connection per request

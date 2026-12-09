@@ -230,3 +230,11 @@ class RateNotFound(DomainError):
 
 class InvalidExchange(DomainError):
     code = 'invalid_exchange'
+
+
+class InvalidAccount(DomainError):
+    code = 'invalid_account'
+
+
+class OverdraftInUse(DomainError):
+    code = 'overdraft_in_use'

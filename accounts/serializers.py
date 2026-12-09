@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from accounts import ledger
 from accounts.models import (
     Account,
     AccountingPeriod,
@@ -35,6 +36,8 @@ class AccountSerializer(serializers.ModelSerializer):
             'name',
             'type',
             'balance_minor',
+            'overdraft_limit_minor',
+            'balance_derived',
             'currency',
             'counterparty',
             'restricted',
@@ -46,19 +49,21 @@ class AccountSerializer(serializers.ModelSerializer):
         # The code is unique within an entity; the use case reports a clash.
         validators = []
 
+    def to_representation(self, account):
+        data = super().to_representation(account)
+        if account.balance_derived:
+            # Not on the row: a list view works these out in one query and
+            # leaves them on the instances (ledger.balances_of).
+            balance = getattr(account, 'derived_balance', None)
+            data['balance_minor'] = balance if balance is not None else ledger.balance_of(account)
+        return data
 
-class AccountUpdateSerializer(AccountSerializer):
-    entity = serializers.IntegerField(source='entity_id', read_only=True)
 
-    class Meta(AccountSerializer.Meta):
-        read_only_fields = ('code', 'type', 'balance_minor', 'currency', 'counterparty', 'restricted', 'closed_at')
+class AccountUpdateSerializer(serializers.Serializer):
+    """What can be changed on an account after it is opened."""
 
-    def update(self, instance, validated_data):
-        instance.name = validated_data['name']
-        # Not a full save(): that would write back the balance as it was when
-        # this request read the account, undoing any entry posted since.
-        instance.save(update_fields=['name', 'updated_at'])
-        return instance
+    name = serializers.CharField(max_length=255)
+    overdraft_limit_minor = serializers.IntegerField(required=False, min_value=0, max_value=2**63 - 1)
 
 
 class TransferRequestSerializer(serializers.Serializer):
@@ -238,6 +243,8 @@ class EntrySearchSerializer(serializers.Serializer):
     amount_max = serializers.IntegerField(required=False, min_value=0)
     date_from = serializers.DateField(required=False)
     date_to = serializers.DateField(required=False)
+    account_name = serializers.CharField(required=False, min_length=2, max_length=200)
+    bank_description = serializers.CharField(required=False, min_length=3, max_length=200)
 
     def validate(self, filters):
         if filters.get('amount_min', 0) > filters.get('amount_max', float('inf')):

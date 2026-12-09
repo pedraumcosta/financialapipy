@@ -60,7 +60,7 @@ def test_an_account_belongs_to_the_main_entity_unless_told_otherwise(casper, sub
 def test_each_entity_has_its_own_system_accounts_and_codes(casper, sub_bank, subsidiary):
     # Opening balances went to an equity account of each entity, with the same code.
     opening = Account.objects.filter(code='OPENING-USD').order_by('entity_id')
-    assert [(account.entity_id, account.balance_minor) for account in opening] == [
+    assert [(account.entity_id, ledger.balance_of(account)) for account in opening] == [
         (casper.entity_id, 100000),
         (subsidiary.pk, 20000),
     ]

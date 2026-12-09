@@ -382,6 +382,7 @@ def tie_out():
             open_total = Invoice.objects.filter(
                 kind=kind, entity_id=account.entity_id, currency=account.currency, status=Invoice.Status.OPEN
             ).aggregate(total=Coalesce(Sum(F('total_minor') - F('paid_minor')), 0))['total']
-            if open_total != account.balance_minor:
-                differences.append({'account': account.code, 'ledger': account.balance_minor, 'subledger': open_total})
+            in_ledger = ledger.balance_of(account)
+            if open_total != in_ledger:
+                differences.append({'account': account.code, 'ledger': in_ledger, 'subledger': open_total})
     return differences

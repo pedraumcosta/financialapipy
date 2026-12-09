@@ -94,10 +94,16 @@ def lock_accounts(account_ids):
     locked = (
         Account.objects.select_for_update(of=('self',))
         .select_related('entity')
-        .filter(pk__in=account_ids)
+        .filter(pk__in=account_ids, balance_derived=False)
         .order_by('pk')
     )
     accounts = {account.pk: account for account in locked}
+    if len(accounts) < len(account_ids):
+        # The rest either do not exist or keep no balance on their row.
+        # Those need no lock: there is nothing on the row to protect. This
+        # second query runs only when such an account is involved.
+        unlocked = Account.objects.select_related('entity').filter(pk__in=account_ids, balance_derived=True)
+        accounts.update({account.pk: account for account in unlocked})
     for account_id in account_ids:
         if account_id not in accounts:
             raise AccountNotFound(account_id)
@@ -157,14 +163,16 @@ def post_to_locked_accounts(
     # Every balance is checked before anything is written.
     for account_id, change in changes.items():
         account = accounts[account_id]
+        if account.balance_derived:
+            continue
         account.balance_minor += change
-        if account.balance_minor < 0 and not account.may_go_negative:
+        if account.balance_minor < -account.overdraft_limit_minor and not account.may_go_negative:
             raise InsufficientFunds(f'Account {account.pk} does not hold {-change}.')
         if abs(account.balance_minor) > MAX_MINOR:
             raise BalanceLimitExceeded(f'Account {account.pk} cannot hold a balance that large.')
 
     for account_id, change in changes.items():
-        if change:
+        if change and not accounts[account_id].balance_derived:
             accounts[account_id].save(update_fields=['balance_minor', 'updated_at'])
     try:
         entry = JournalEntry.objects.create(
@@ -360,10 +368,27 @@ def balance_from_lines(account):
     return net_debit if account.is_debit_normal else -net_debit
 
 
+def balances_of(accounts):
+    """
+    The balance of each account, by id: the cached column, or for an account
+    that keeps none, the sum of its lines. One query for all of the latter.
+    """
+    balances = {account.pk: account.balance_minor for account in accounts if not account.balance_derived}
+    derived = [account.pk for account in accounts if account.balance_derived]
+    if derived:
+        for account in with_line_totals(Account.objects.filter(pk__in=derived)):
+            balances[account.pk] = balance_from_lines(account)
+    return balances
+
+
+def balance_of(account):
+    return balances_of([account])[account.pk]
+
+
 def accounts_out_of_balance():
     """Accounts whose cached balance is not the sum of their lines. Empty when the ledger is sound."""
     return [
         account
-        for account in with_line_totals(Account.objects.order_by('pk'))
+        for account in with_line_totals(Account.objects.filter(balance_derived=False).order_by('pk'))
         if account.balance_minor != balance_from_lines(account)
     ]

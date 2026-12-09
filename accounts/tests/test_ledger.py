@@ -97,7 +97,8 @@ def test_only_an_equity_account_may_go_below_zero(casper):
     equity = Account.objects.get(code='OPENING-USD')
 
     # 100,000 of assets less a 150,000 liability: a deficit of 50,000.
-    assert balances(casper, loan, equity) == [100000, 150000, -50000]
+    assert balances(casper, loan) == [100000, 150000]
+    assert ledger.balance_of(equity) == -50000
     assert ledger.accounts_out_of_balance() == []
     with pytest.raises(InsufficientFunds):
         ledger.post_entry([debit(loan.pk, 150001), credit(equity.pk, 150001)], memo='Too much')

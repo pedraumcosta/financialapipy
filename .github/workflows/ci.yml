@@ -72,6 +72,9 @@ jobs:
       - name: Models and migrations agree
         run: python manage.py makemigrations --check --dry-run
 
+      - name: No new migration blocks an existing table
+        run: python manage.py check_migrations
+
       # Fails on anything the generator had to guess.
       - name: The OpenAPI description is complete
         run: python manage.py spectacular --validate --fail-on-warn --file /tmp/openapi.yml

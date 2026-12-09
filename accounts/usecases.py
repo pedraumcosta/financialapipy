@@ -18,10 +18,12 @@ from accounts.errors import (  # noqa: F401  (the errors are part of this module
     EntryAlreadyReversed,
     EntryNotFound,
     InsufficientFunds,
+    InvalidAccount,
     InvalidAmount,
     InvalidEntry,
     NotABankAccount,
     NotAnAssetAccount,
+    OverdraftInUse,
     PeriodClosed,
     RateNotFound,
     SameAccount,
@@ -43,7 +45,16 @@ def system_account(entity, code, name, type, currency, **extra):
 
 def opening_balance_account(entity, currency):
     """The equity account that is the other side of every opening balance of the entity in `currency`."""
-    return system_account(entity, f'OPENING-{currency}', f'Opening balances ({currency})', AccountType.EQUITY, currency)
+    return system_account(
+        entity,
+        f'OPENING-{currency}',
+        f'Opening balances ({currency})',
+        AccountType.EQUITY,
+        currency,
+        # One side of every opening balance in the currency: with a balance on
+        # its row, every account opened would wait for the one before.
+        balance_derived=True,
+    )
 
 
 def get_entity(entity_id):
@@ -55,7 +66,17 @@ def get_entity(entity_id):
         raise EntityNotFound(entity_id)
 
 
-def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, code=None, posted_by=None, entity=None):
+def open_account(
+    name,
+    currency='USD',
+    balance_minor=0,
+    type=AccountType.ASSET,
+    code=None,
+    posted_by=None,
+    entity=None,
+    balance_derived=False,
+    overdraft_limit_minor=0,
+):
     """
     Create an account in an entity (the main one unless told otherwise). An
     opening balance is not a number written on the account: it is an entry
@@ -64,10 +85,23 @@ def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, 
     """
     with transaction.atomic():
         entity = get_entity(entity)
+        if balance_derived and type in (AccountType.ASSET, AccountType.LIABILITY):
+            raise InvalidAccount(
+                'An asset or liability account keeps its balance on its row: '
+                'that is what lets the ledger refuse an overdraft.'
+            )
         try:
             # Its own savepoint: a refused insert must not spoil the caller's transaction.
             with transaction.atomic():
-                account = Account.objects.create(entity=entity, name=name, currency=currency, type=type, code=code)
+                account = Account.objects.create(
+                    entity=entity,
+                    name=name,
+                    currency=currency,
+                    type=type,
+                    code=code,
+                    balance_derived=balance_derived,
+                    overdraft_limit_minor=overdraft_limit_minor,
+                )
         except IntegrityError as error:
             if 'account_code_unique_per_entity' in str(error):
                 raise AccountCodeTaken(f'Entity {entity.code} already has an account with the code {code}.')
@@ -209,6 +243,28 @@ def transfer(from_account_id, to_account_id, amount_minor, posted_by=None):
         )
 
 
+def update_account(account_id, name=None, overdraft_limit_minor=None):
+    """Rename an account, change how far it may be overdrawn, or both."""
+    with transaction.atomic():
+        # Locked: the balance must not move between the check and the write.
+        account = locked_account(account_id)
+        changed = ['updated_at']
+        if name is not None:
+            account.name = name
+            changed.append('name')
+        if overdraft_limit_minor is not None:
+            if account.balance_minor < -overdraft_limit_minor:
+                raise OverdraftInUse(
+                    f'Account {account.pk} is overdrawn by {-account.balance_minor}; the limit cannot go below that.'
+                )
+            account.overdraft_limit_minor = overdraft_limit_minor
+            changed.append('overdraft_limit_minor')
+        # Only the named columns: a full save would write back the balance as
+        # this request read it.
+        account.save(update_fields=changed)
+        return account
+
+
 def locked_account(account_id):
     try:
         return Account.objects.select_for_update().get(pk=account_id)
@@ -225,7 +281,7 @@ def close_account(account_id):
         # Locked, as a posting locks it: no line can arrive between the
         # balance check and the close.
         account = locked_account(account_id)
-        if account.balance_minor != 0:
+        if ledger.balance_of(account) != 0:
             raise AccountNotEmpty(f'Account {account_id} still holds a balance.')
         if not account.closed_at:
             account.closed_at = timezone.now()
@@ -252,7 +308,7 @@ def delete_account(account_id):
             account = Account.objects.select_for_update().get(pk=account_id)
         except Account.DoesNotExist:
             raise AccountNotFound(account_id)
-        if account.balance_minor != 0:
+        if ledger.balance_of(account) != 0:
             raise AccountNotEmpty(f'Account {account_id} still holds a balance.')
         try:
             account.delete()

@@ -1,18 +1,20 @@
 import datetime
 
 import pytest
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
 
+from accounts import ledger
 from accounts.api_errors import ERROR_STATUS
 from accounts.models import Account, JournalEntry, Transfer, default_entity
 from accounts.serializers import (
     AccountSerializer,
-    AccountUpdateSerializer,
     TransferSerializer,
 )
-from accounts.usecases import DomainError, open_account, transfer
+from accounts.usecases import DomainError, open_account, transfer, update_account
 
 pytestmark = pytest.mark.django_db
 
@@ -83,7 +85,9 @@ def test_an_opening_balance_is_a_journal_entry(api_client):
     lines = entry.lines.order_by('pk').values_list('account_id', 'debit_minor', 'credit_minor')
     assert entry.memo == 'Opening balance'
     assert list(lines) == [(response.data['id'], 40000, 0), (equity.pk, 0, 40000)]
-    assert (equity.type, equity.balance_minor) == ('equity', 40000)
+    # The equity account keeps no balance on its row; it is the sum of its lines.
+    assert (equity.type, equity.balance_derived, equity.balance_minor) == ('equity', True, 0)
+    assert ledger.balance_of(equity) == 40000
 
 
 def test_create_account_with_a_code_and_a_type(api_client):
@@ -153,17 +157,19 @@ def test_update_cannot_change_the_balance_or_the_currency(api_client, casper):
     assert (casper.type, casper.code) == ('asset', None)
 
 
-def test_update_does_not_write_back_a_stale_balance(casper):
-    stale = Account.objects.get(pk=casper.pk)
-    # A transfer commits after this request read the account.
-    Account.objects.filter(pk=casper.pk).update(balance_minor=40000)
+def test_update_writes_only_what_it_was_asked_to_change(casper, django_assert_num_queries):
+    # A full save would write back the balance as this request read it,
+    # undoing any entry posted since. The UPDATE names its columns.
+    with CaptureQueriesContext(connection) as queries:
+        update_account(casper.pk, name='Casper II')
 
-    serializer = AccountUpdateSerializer(stale, data={'name': 'Casper II'})
-    serializer.is_valid(raise_exception=True)
-    serializer.save()
-
+    updates = [query['sql'] for query in queries if query['sql'].startswith('UPDATE')]
+    assert len(updates) == 1
+    assert '"name"' in updates[0] and '"balance_minor"' not in updates[0]
+    # And it reads the row under a lock, not from an earlier read.
+    assert any('FOR UPDATE' in query['sql'] for query in queries)
     casper.refresh_from_db()
-    assert (casper.name, casper.balance_minor) == ('Casper II', 40000)
+    assert (casper.name, casper.balance_minor) == ('Casper II', 100000)
 
 
 def test_invalid_update_account(api_client, casper):

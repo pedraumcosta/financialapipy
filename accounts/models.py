@@ -86,7 +86,17 @@ class Account(models.Model):
     name = models.CharField(max_length=255)
     type = models.CharField(max_length=9, choices=AccountType.choices, default=AccountType.ASSET)
     balance_minor = models.BigIntegerField(default=0, validators=[MinValueValidator(0)])
+    # How far below zero the balance may go. Zero for most accounts; a bank
+    # account with an agreed overdraft has the size of the facility here.
+    overdraft_limit_minor = models.BigIntegerField(default=0, validators=[MinValueValidator(0)])
     currency = models.CharField(max_length=3, default='USD', validators=[validate_currency_code])
+    # When set, the balance is not kept on this row: it is the sum of the
+    # account's lines whenever it is asked for, and balance_minor stays at
+    # zero. A posting then takes no lock on the row, so an account that is
+    # one side of most entries does not make every posting wait for the
+    # previous one. The price: the ledger cannot refuse to take such an
+    # account below zero, so it is not offered for assets and liabilities.
+    balance_derived = models.BooleanField(default=False)
     # When set, only the users listed in AccountAccess may post to it.
     restricted = models.BooleanField(default=False)
     # Set when the account is retired. A closed account keeps its history and
@@ -100,8 +110,13 @@ class Account(models.Model):
     class Meta:
         constraints = [
             models.CheckConstraint(
-                condition=Q(balance_minor__gte=0) | Q(type=AccountType.EQUITY) | Q(counterparty__isnull=False),
-                name='account_balance_minor_non_negative',
+                condition=Q(balance_minor__gte=-F('overdraft_limit_minor'))
+                | Q(type=AccountType.EQUITY)
+                | Q(counterparty__isnull=False),
+                name='account_balance_within_overdraft_limit',
+            ),
+            models.CheckConstraint(
+                condition=Q(overdraft_limit_minor__gte=0), name='account_overdraft_limit_not_negative'
             ),
             models.UniqueConstraint(fields=['entity', 'code'], name='account_code_unique_per_entity'),
             models.CheckConstraint(
