@@ -8,6 +8,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 4. [Upgrade breaks, Django 1.11 to 5.2](#4-upgrade-breaks-django-111-to-52)
 5. [Deliberately missing after milestone 1](#5-deliberately-missing-after-milestone-1)
 6. [Milestone 2: the ledger](#6-milestone-2-the-ledger)
+7. [Milestone 3: idempotency and the bank feed](#7-milestone-3-idempotency-and-the-bank-feed)
 
 ## 1. Defects in the 2021 code
 
@@ -165,7 +166,7 @@ Each defect was checked by reading the source. Those marked **reproduced** were 
 |---|---|
 | **M1** (merged, pull request 1) | Python 3.12, Django 5.2 LTS, PostgreSQL 16, settings from the environment, pytest-django, CI. Money as integer minor units with a currency. Atomic, locked, recorded transfer behind `POST /api/v1/transfers`. Balance writable only through a transfer. |
 | **M2** (section 6) | Double-entry ledger: journal entries and lines, balanced-entry enforcement, immutable entries with reversal, opening-balance migration, trial balance. |
-| **M3** | Idempotency keys on posting endpoints, a deduplicating bank-transaction import, one Celery task run on commit. |
+| **M3** (section 7) | Idempotency keys on posting endpoints, a deduplicating bank-transaction import, one Celery task run on commit. |
 | **M4** | DRF viewsets and routers, auth and permissions, pagination, transaction search. |
 | **M5** | Lint and type gates in CI, Dockerfile, README rewritten, further decision records. |
 
@@ -302,3 +303,42 @@ Eight concurrent reversals of one entry post exactly one; the other seven are re
 - **One hot row.** Every opening balance in a currency locks that currency's equity account. Fine for opening accounts; the pattern would not suit a busy revenue account (see the decision record).
 - **No endpoint posts a general entry or a reversal.** That is milestone 4, with authentication. Idempotency is milestone 3.
 - **The `bigint` overflow** of section 5 is unchanged (milestone 5).
+
+## 7. Milestone 3: idempotency and the bank feed
+
+Branch `modernize/m3-idempotency`. The decisions are in [adr/0003-the-idempotency-store.md](adr/0003-the-idempotency-store.md).
+
+### What changed
+
+- **`Idempotency-Key`** on `POST /api/v1/transfers` and `POST /api/v1/accounts/` (`accounts/idempotency.py`). The same key and request replays the stored response; a changed request is 422; a request whose first copy is still running is 409. The key, the work and the stored response commit together. This closes the idempotency item of section 5.
+- **Advisory locks** (`accounts/locks.py`): transaction-scoped PostgreSQL locks on a name. Used for "this key is in flight" and for "one matcher per bank account".
+- **Bank feed import**: `POST /api/v1/accounts/<id>/bank-transactions` stores the lines of a feed in `bank_transaction`. The bank's id for a line is unique per bank account, and the insert is one `INSERT ... SELECT FROM unnest(...) ON CONFLICT DO NOTHING RETURNING`, so a feed delivered twice stores nothing the second time and the response says how many lines were new.
+- **One background task**, sent on commit. After an import that stored something, `transaction.on_commit` sends a Celery task that matches bank lines to journal entries: same account, same amount on the right side, dated within three days, each entry matched at most once. The task is safe to run twice.
+- **Celery** with Redis as the broker. With no `CELERY_BROKER_URL` a task runs in the calling process, which is how the tests and a bare development setup run.
+
+### Measured
+
+On 2026-12-09.
+
+| Scenario | Result |
+|---|---|
+| 16 simultaneous `POST /api/v1/transfers` with one key | 1 transfer. One 201 and fifteen 409 `idempotency_key_in_use`, in 5 runs of 5. |
+| The same 16 requests without a key | 16 transfers. |
+| A second request while the first is held mid-flight | 409 at once, without waiting. After the first commits, the same request replays its 201. |
+| A request that raises after the transfer was made | 500. No transfer and no key are stored. The same key then succeeds. |
+
+The tests were checked by breaking the code. Without the advisory lock, the in-flight test and the 16-request test fail. With the task sent inside the transaction instead of on commit, both on-commit tests fail.
+
+The task was also run once on a real worker (`celery -A financial_services worker`, Redis 7 in Docker): the bank line was unmatched when the import returned and matched to the right entry after the worker ran, in 16 ms of task time. The test suite itself never uses a broker.
+
+Tests: 155, up from 119.
+
+### Deliberately missing after milestone 3
+
+- **Keys are not scoped to a caller.** There are no callers yet; milestone 4 adds authentication, and a key should then belong to its user.
+- **Nothing schedules the purge** of expired keys.
+- **A bank line whose content changed** under the same id is treated as a duplicate and ignored. A real feed needs a rule for corrections.
+- **A feed with no ids.** `external_id` is required. Deduplicating on date, amount and description would merge two genuine identical payments.
+- **Matching is the simplest rule that works**: one bank line to one entry, exact amount. No many-to-one, no tolerance, no suggestions for a person to confirm, and one query per unmatched line.
+- **No retry policy, no dead-letter handling, no monitoring** of the task. Late acknowledgement is on, so a task whose worker dies is delivered again.
+- **Posting from a bank line.** An unmatched line does not create an entry.

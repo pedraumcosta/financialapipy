@@ -8,7 +8,7 @@ Questions to this works should be sent to `pcosta@gmail.com`.
 
 This repository is a prototype written in 2021 on Django 1.11 and MySQL. That version is kept at the tag `v2021-prototype`. It is being rebuilt in December 2026, one milestone at a time. [docs/MODERNIZATION.md](docs/MODERNIZATION.md) lists what was wrong with the 2021 code, what replaced it, what was measured and what is still missing.
 
-Milestones 1 and 2 are done. The code runs on Python 3.12, Django 5.2 LTS and PostgreSQL 16, money is stored as integer minor units, and a transfer is atomic, safe under concurrency and recorded. Since milestone 2 every balance is the sum of the lines of a double-entry journal that the database keeps balanced and append-only. There is still no authentication and no idempotency, so this is not ready to deploy.
+Milestones 1 to 3 are done. The code runs on Python 3.12, Django 5.2 LTS and PostgreSQL 16, money is stored as integer minor units, and a transfer is atomic, safe under concurrency and recorded. Since milestone 2 every balance is the sum of the lines of a double-entry journal that the database keeps balanced and append-only. Since milestone 3 a repeated request with an `Idempotency-Key` has one effect, and a bank feed can be imported twice without storing a line twice. There is still no authentication, so this is not ready to deploy.
 
 # Build and Development
 
@@ -39,9 +39,10 @@ set -a; source .env; set +a
 
 4. Start PostgreSQL and create the tables
 ```
-docker compose up -d --wait
+docker compose up -d --wait db
 python manage.py migrate
 ```
+Background tasks run inside the web process unless `CELERY_BROKER_URL` is set. To run them on a worker, start Redis with `docker compose up -d redis`, set the URL as shown in `.env.example`, and run `celery -A financial_services worker`.
 
 5. Run the tests
 ```
@@ -73,6 +74,7 @@ Every amount is an integer in the minor unit of its currency (cents for USD), in
 | PUT | `/api/v1/accounts/<id>` | `name` | 200, the account | 400, 404 |
 | DELETE | `/api/v1/accounts/<id>` | | 204 | 404, 409 |
 | POST | `/api/v1/transfers` | `from_account`, `to_account`, `amount_minor` | 201, the transfer | 400, 404, 409, 422 |
+| POST | `/api/v1/accounts/<id>/bank-transactions` | `transactions`: a list of `external_id`, `posted_on`, `amount_minor` (signed), optional `description` | 200, counts of new and duplicate lines | 400, 404, 422 |
 | GET | `/api/v1/trial-balance` | optional query `as_of=YYYY-MM-DD` | 200, debits and credits per account | 400 |
 
 An account looks like this:
@@ -92,6 +94,25 @@ curl -X POST http://localhost:8000/api/v1/transfers \
 {"id": 1, "from_account": 1, "to_account": 2, "amount_minor": 2500, "currency": "USD", "entry": 3, "created_at": "2026-12-05T00:13:02.564016Z"}
 ```
 
+Both `POST` endpoints that move money accept an `Idempotency-Key` header of up to 255 characters. Send the same key when you repeat a request and it takes effect once:
+```
+curl -X POST http://localhost:8000/api/v1/transfers \
+     -H 'Content-Type: application/json' -H 'Idempotency-Key: 7f9c2e6a' \
+     -d '{"from_account": 1, "to_account": 2, "amount_minor": 2500}'
+```
+The repeat gets the stored response with the header `Idempotent-Replayed: true`. A key is remembered for 48 hours. The design is in [docs/adr/0003-the-idempotency-store.md](docs/adr/0003-the-idempotency-store.md).
+
+A bank feed is imported per bank account. The bank's own id for each line is the duplicate check, so sending a file again is safe:
+```
+curl -X POST http://localhost:8000/api/v1/accounts/1/bank-transactions \
+     -H 'Content-Type: application/json' \
+     -d '{"transactions": [{"external_id": "b-881", "posted_on": "2026-12-09", "amount_minor": -2500, "description": "Wire out"}]}'
+```
+```
+{"received": 1, "imported": 1, "duplicates": 0}
+```
+After the import commits, a background task matches each new line to a journal entry on that account with the same amount, dated within three days.
+
 A request that a rule refuses gets a body with a `code` and a `detail`, for example `{"code": "insufficient_funds", "detail": "Account 1 does not hold 99999999."}`:
 
 | Status | `code` | Meaning |
@@ -104,6 +125,10 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 422 | `same_account` | `from_account` and `to_account` are the same account. |
 | 422 | `currency_mismatch` | The two accounts are in different currencies. |
 | 422 | `not_an_asset_account` | A transfer names an account that is not an asset account. |
+| 422 | `not_a_bank_account` | A bank feed was sent for an account that is not an asset account. |
+| 400 | `invalid_idempotency_key` | The `Idempotency-Key` header is empty or longer than 255 characters. |
+| 409 | `idempotency_key_in_use` | A request with this key is still being processed. |
+| 422 | `idempotency_key_reused` | This key was already used for a different request. |
 
 The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 
@@ -120,7 +145,7 @@ The trial balance lists, for every account, the total of its debit lines and of 
 - No API authentication: anyone who can reach the API can open an account with any balance and move money.
 - No accounting periods: an entry can be posted with any date, and nothing is ever closed.
 - A journal entry can be reversed in code, but no endpoint posts a general entry or a reversal yet.
-- A transfer request that is sent twice is executed twice.
+- Without an `Idempotency-Key`, a transfer request that is sent twice is executed twice.
 - The API uses the database PK as the account identifier.
 
 The full list, with the milestone that addresses each item, is in [docs/MODERNIZATION.md](docs/MODERNIZATION.md).
