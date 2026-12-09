@@ -1,8 +1,8 @@
 # financialapipy
 
-A small accounting API on Django and PostgreSQL: a chart of accounts, a double-entry journal that the database keeps balanced and append-only, transfers, bank-feed import with matching, and search.
+A small accounting API on Django and PostgreSQL: a double-entry journal that the database keeps balanced and append-only, with entities and currencies, accounting periods, approvals, receivables and payables, bank reconciliation and search.
 
-It is also a before-and-after. I wrote the first version in 2021 as a prototype, on Django 1.11 and MySQL. In December 2026 I rebuilt it in five milestones and a closing pass, one pull request each, the way I would build it now. The 2021 code is kept at the tag `v2021-prototype` and its history is not rewritten, so every claim below can be checked against it.
+It is also a before-and-after. I wrote the first version in 2021 as a prototype, on Django 1.11 and MySQL. In December 2026 I rebuilt it in fourteen milestones, one pull request each, the way I would build it now. The 2021 code is kept at the tag `v2021-prototype` and its history is not rewritten, so every claim below can be checked against it.
 
 Questions: `pcosta@gmail.com`.
 
@@ -19,9 +19,22 @@ Questions: `pcosta@gmail.com`.
 | Every endpoint was public. | Token or session authentication. Posting and reversing are separate permissions. | `accounts/tests/test_api.py` |
 | Lists returned every row. There was no way to read a transfer. | Cursor pagination everywhere. The journal can be searched by memo, account, amount and date, with an index the tests check is used. | MODERNIZATION section 8 |
 | The secret key was in the repository. Django 1.11 had been out of support since 2020. | Settings from the environment; the app refuses to start without a key. Python 3.12, Django 5.2 LTS, PostgreSQL 16. | `financial_services/settings.py` |
-| No CI, no container, tests on Django's runner. | 215 tests on pytest; CI runs lint, the formatter, a type check of the service layer, the deployment checklist with warnings as errors, a validation of the generated OpenAPI description, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
+| No CI, no container, tests on Django's runner. | 368 tests on pytest. CI runs lint, the formatter, a type check of the whole application, the deployment checklist with warnings as errors, a check that no migration blocks a table, a validation of the OpenAPI description and of the Kubernetes manifests, a dependency audit, the tests against PostgreSQL, an image build, and a load test that ends by checking the books. | `.github/workflows/ci.yml` |
 
-What it still is not: a product. Rates are not fetched from anywhere, and consolidation is the minimum. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
+The rebuild then went on past the 2021 feature set, one milestone per gap it had listed:
+
+| Milestone | What it added | Decision record |
+|---|---|---|
+| 7 | Accounting periods and a close that the database enforces | [4](docs/adr/0004-periods-and-the-close.md) |
+| 8 | Draft entries, approval as the posting event, separation of duties | [5](docs/adr/0005-approvals-and-separation-of-duties.md) |
+| 9 | Bank reconciliation as a workflow of suggestions a person confirms | [6](docs/adr/0006-reconciliation-as-a-workflow.md) |
+| 10 | Invoices, bills, payments and aging, tied to control accounts | [7](docs/adr/0007-receivables-payables-and-the-control-account.md) |
+| 11 | Entities, intercompany transfers, currencies, revaluation, consolidation | [8](docs/adr/0008-entities-and-intercompany.md), [9](docs/adr/0009-currencies-revaluation-and-consolidation.md) |
+| 12 | A database role that owns nothing, lock-free balances, overdraft limits, non-blocking migrations | [10](docs/adr/0010-hardening-the-database.md) |
+| 13 | Metrics, tracing, error reporting, expiring tokens, rate limits, a hashed dependency lock | [11](docs/adr/0011-operating-the-service.md) |
+| 14 | A load test with a verdict, Kubernetes manifests, a release procedure | [12](docs/adr/0012-proof-under-load-and-deployment.md) |
+
+What it still is not: a product someone keeps their books in. It has never been deployed, it has no backup or restore, and each accounting feature is the minimum that makes the engineering point. [Section 20 of the modernization notes](docs/MODERNIZATION.md#20-what-remains) lists what remains.
 
 ## Run it
 
@@ -64,12 +77,19 @@ python manage.py check_migrations
 pytest
 ```
 
+### Under load
+With the container setup running (next section) and a token whose user may post:
+```
+python loadtest/loadtest.py --token <token> --seconds 30
+```
+Thirty-two clients in four processes transfer between the same accounts, a quarter of the requests sent three times under one idempotency key. It prints throughput and latency, then reads every account back and fails unless the money is all there, nothing is below zero, the trial balance balances and no key moved money twice. Raise the rate limit for it: `THROTTLE_USER=100000000/min`.
+
 ### The API description and the admin
 `GET /api/v1/schema` is the OpenAPI 3 description, generated from the views; `/api/v1/docs` shows it as a page (log in at `/admin/` first, since nothing is public). The Django admin lists accounts, journal entries with their lines, transfers and bank lines, read-only: every change goes through the API.
 
 ### Watching it run
 - `GET /healthz`: 200 when the process can reach its database.
-- `GET /metrics`: Prometheus metrics, with `Authorization: Bearer <METRICS_TOKEN>`. It does not exist unless that variable is set. Requests and latency by route, entries posted, refusals by code, lock timeouts, failed tasks.
+- `GET /metrics`: Prometheus metrics, with `Authorization: Bearer <METRICS_TOKEN>`. It does not exist unless that variable is set. Requests and latency by route, entries posted, refusals by code, database retries, failed tasks.
 - Every response has `X-Request-ID`, and every log line the request caused carries it. Send your own and it is used.
 - Set `OTEL_EXPORTER_OTLP_ENDPOINT` to send traces to an OpenTelemetry collector, and `SENTRY_DSN` to report unhandled exceptions. Both are off by default. Traces carry SQL without its values; error reports carry no request body, cookies or user details.
 
@@ -83,6 +103,8 @@ SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')" doc
 This builds the image, runs the migrations once as the owner of the tables, and starts the web process (gunicorn, as a non-root user) and a Celery worker next to PostgreSQL and Redis. The image installs exactly what `requirements.lock` lists, by hash. After changing `requirements.txt`, regenerate it with `pip-compile --generate-hashes --strip-extras --output-file requirements.lock requirements.txt`. Web and worker connect to the database as a second role, set up by `python manage.py setup_app_role`, that can read and write rows and cannot truncate a table, change one, or drop a trigger. `GET /healthz` answers 200 when the process can reach its database.
 
 With `DEBUG` off the application expects a TLS-terminating proxy in front of it: it redirects plain HTTP to HTTPS, sends HSTS and marks its cookies secure. Without a proxy, every path except `/healthz` answers with a redirect. To try the API directly, send the header the proxy would: `-H 'X-Forwarded-Proto: https'`.
+
+`deploy/base/` has the same service as Kubernetes manifests, and [docs/RELEASE.md](docs/RELEASE.md) is the release and rollback procedure. Neither has been used against a cluster; CI validates the manifests.
 
 Migrations are not run when the container starts, because several replicas would race. Run `python manage.py migrate` once per release. Statements wait at most `DB_LOCK_TIMEOUT_MS` for a lock, so a migration that cannot get its lock fails fast and does not queue traffic behind it; see section 9 of the modernization notes for which migrations here would need rewriting on a large, live table.
 
@@ -339,6 +361,7 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 422 | `different_entities`, `same_entity` | A transfer was asked across entities, or an intercompany transfer within one. |
 | 422 | `rate_not_found` | An amount had to be converted and no exchange rate is stored for the date. |
 | 422 | `invalid_exchange` | An exchange between accounts in one currency, or of two entities, or of nothing. |
+| 503 | `busy` | The database asked for a retry: a lock was not free in time, or two requests conflicted. Nothing was written; send the request again after `Retry-After`. |
 | 409 | `insufficient_funds` | The entry would take an account below zero, or below its overdraft limit. |
 | 409 | `account_not_empty`, `account_has_history` | The account cannot be deleted in its current state. |
 | 409 | `entry_already_reversed` | The entry has a reversal already. |
@@ -378,17 +401,18 @@ The trial balance lists, for every account, the total of its debit lines and of 
 The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 
 ## Limitations
-- Periods exist, but there is no fiscal calendar, and a close only locks: it does not check that the period reconciles.
-- Entities share users, permissions and accounting periods.
-- Exchange rates are entered by hand. Consolidation is a report with intercompany balances removed and a translation adjustment; it does not handle minority interests or intercompany revenue.
-- Receivables and payables are the minimum: no tax, credit notes, money on account or reminders.
-- Approval is one step by one person: no chains, no amount thresholds. Account restrictions cover posting, not reading.
-- Without an `Idempotency-Key`, a request that is sent twice is executed twice.
-- Accounts are identified by their database primary key.
-- Metrics, traces and error reports exist; nothing alerts on them, and there are no dashboards.
+- It has never been deployed. The manifests are validated, not applied, and there is no backup or restore.
+- The accounting features are each a minimum: no fiscal calendar, one-step approval, no tax or credit notes, a simple matcher, a consolidation without minority interests.
+- Entities share users, permissions and accounting periods; reading is not restricted by entity or account.
+- Exchange rates are entered by hand.
 - Tokens are one per user, without scopes. The limit on failed authentication is per address.
+- Metrics, traces and error reports exist; nothing alerts on them.
+- Without an `Idempotency-Key`, a request that is sent twice is executed twice.
+
+The full list is [section 20 of the modernization notes](docs/MODERNIZATION.md#20-what-remains).
 
 ## History
 - [docs/MODERNIZATION.md](docs/MODERNIZATION.md): the defects of 2021, and one section per milestone.
-- [docs/adr/](docs/adr/): the decisions, each with the alternative that was not taken.
+- [docs/adr/](docs/adr/): the twelve decision records, each with the alternative that was not taken.
+- [docs/RELEASE.md](docs/RELEASE.md): how a release goes out and how to go back.
 - [docs/DESIGN_NOTES_2021.md](docs/DESIGN_NOTES_2021.md): the design essay that was this README in 2021, unchanged.
