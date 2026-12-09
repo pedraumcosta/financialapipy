@@ -2,7 +2,7 @@
 
 A small accounting API on Django and PostgreSQL: a chart of accounts, a double-entry journal that the database keeps balanced and append-only, transfers, bank-feed import with matching, and search.
 
-It is also a before-and-after. I wrote the first version in 2021 as a prototype, on Django 1.11 and MySQL. In December 2026 I rebuilt it in five milestones, one pull request each, the way I would build it now. The 2021 code is kept at the tag `v2021-prototype` and its history is not rewritten, so every claim below can be checked against it.
+It is also a before-and-after. I wrote the first version in 2021 as a prototype, on Django 1.11 and MySQL. In December 2026 I rebuilt it in five milestones and a closing pass, one pull request each, the way I would build it now. The 2021 code is kept at the tag `v2021-prototype` and its history is not rewritten, so every claim below can be checked against it.
 
 Questions: `pcosta@gmail.com`.
 
@@ -19,9 +19,9 @@ Questions: `pcosta@gmail.com`.
 | Every endpoint was public. | Token or session authentication. Posting and reversing are separate permissions. | `accounts/tests/test_api.py` |
 | Lists returned every row. There was no way to read a transfer. | Cursor pagination everywhere. The journal can be searched by memo, account, amount and date, with an index the tests check is used. | MODERNIZATION section 8 |
 | The secret key was in the repository. Django 1.11 had been out of support since 2020. | Settings from the environment; the app refuses to start without a key. Python 3.12, Django 5.2 LTS, PostgreSQL 16. | `financial_services/settings.py` |
-| No CI, no container, tests on Django's runner. | 211 tests on pytest; CI runs lint, a type check of the service layer, the deployment checklist with warnings as errors, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
+| No CI, no container, tests on Django's runner. | 215 tests on pytest; CI runs lint, the formatter, a type check of the service layer, the deployment checklist with warnings as errors, a validation of the generated OpenAPI description, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
 
-What it still is not: a product. There are no accounting periods, no close, no multi-entity or multi-currency consolidation, no approval workflow and no audit trail of who posted what. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
+What it still is not: a product. There are no accounting periods, no close, no multi-entity or multi-currency consolidation and no approval workflow. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
 
 ## Run it
 
@@ -55,10 +55,15 @@ curl -H 'Authorization: Token <token>' http://localhost:8000/api/v1/accounts
 The checks CI runs, locally:
 ```
 ruff check .
+ruff format --check .
 mypy
+python manage.py spectacular --validate --fail-on-warn --file /tmp/openapi.yml
 python manage.py makemigrations --check --dry-run
 pytest
 ```
+
+### The API description and the admin
+`GET /api/v1/schema` is the OpenAPI 3 description, generated from the views; `/api/v1/docs` shows it as a page (log in at `/admin/` first, since nothing is public). The Django admin lists accounts, journal entries with their lines, transfers and bank lines, read-only: every change goes through the API.
 
 ### Background tasks
 One task exists: matching imported bank lines to journal entries. With `CELERY_BROKER_URL` empty it runs inside the web process as soon as the import commits. To run it on a worker, start Redis with `docker compose up -d redis`, set the URL as shown in `.env.example`, and run `celery -A financial_services worker`.
@@ -145,9 +150,11 @@ curl -X POST http://localhost:8000/api/v1/entries \
      -d '{"memo": "December rent", "entry_date": "2026-12-01", "lines": [{"account": 7, "debit_minor": 90000}, {"account": 1, "credit_minor": 90000}]}'
 ```
 ```
-{"id": 4, "entry_date": "2026-12-01", "memo": "December rent", "posted_at": "2026-12-09T20:41:10.104512Z", "reverses": null, "reversed_by": null,
+{"id": 4, "entry_date": "2026-12-01", "memo": "December rent", "posted_at": "2026-12-09T20:41:10.104512Z", "posted_by": 1, "reverses": null, "reversed_by": null,
  "lines": [{"id": 7, "account": 7, "debit_minor": 90000, "credit_minor": 0, "currency": "USD"}, {"id": 8, "account": 1, "debit_minor": 0, "credit_minor": 90000, "currency": "USD"}]}
 ```
+`posted_by` is the id of the user who posted an entry; it is `null` on entries made by a migration. 
+
 `POST /api/v1/entries/4/reversal` posts the same lines with the sides swapped. The new entry has `"reverses": 4`, and entry 4 then shows the new id in `reversed_by`. An entry is reversed at most once.
 
 ### Searching the journal
@@ -223,8 +230,7 @@ The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 ## Limitations
 - No accounting periods: an entry can be posted with any date, and nothing is ever closed.
 - One set of books. No entities, no tenants, no consolidation; a transfer between currencies is refused.
-- Permissions are global: a user who may post may post to every account. An entry does not record who posted it, and there is no approval step.
-- No machine-readable API description (OpenAPI); this README is the reference.
+- Permissions are global: a user who may post may post to every account. There is no approval step, and nothing stops the user who posted an entry from reversing it if they hold both permissions.
 - Without an `Idempotency-Key`, a request that is sent twice is executed twice.
 - Accounts are identified by their database primary key.
 - No metrics, tracing or error reporting; logs go to the standard streams.
