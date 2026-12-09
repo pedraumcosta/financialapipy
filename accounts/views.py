@@ -3,20 +3,32 @@ from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
 
-from accounts import bank, ledger, periods
-from accounts.errors import PeriodNotFound
+from accounts import access, approvals, bank, ledger, periods
+from accounts.errors import DraftNotFound, PeriodNotFound
 from accounts.idempotency import idempotent
-from accounts.models import Account, AccountingPeriod, BankTransaction, JournalEntry, Transfer
+from accounts.models import Account, AccountingPeriod, BankTransaction, DraftEntry, JournalEntry, Transfer
 from accounts.pagination import NewestFirst, OldestFirst
-from accounts.permissions import CanClosePeriods, CanPost, CanReverse
+from accounts.permissions import (
+    CanApprove,
+    CanClosePeriods,
+    CanManageAccess,
+    CanPost,
+    CanPrepare,
+    CanReverse,
+)
 from accounts.search import search_entries
 from accounts.serializers import (
+    AccountAccessSerializer,
     AccountSerializer,
     AccountUpdateSerializer,
+    ApprovalSerializer,
     BankImportResultSerializer,
     BankImportSerializer,
     BankTransactionQuerySerializer,
     BankTransactionSerializer,
+    DecisionNoteSerializer,
+    DraftEntrySerializer,
+    DraftQuerySerializer,
     EntryRequestSerializer,
     EntrySearchSerializer,
     ErrorSerializer,
@@ -125,6 +137,26 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
     def destroy(self, request, pk):
         delete_account(pk)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(
+        methods=['get'],
+        summary='Whether the account is restricted, and who may post to it',
+        parameters=[ID],
+        responses={200: AccountAccessSerializer, 404: ErrorSerializer},
+    )
+    @extend_schema(
+        methods=['put'],
+        summary='Restrict the account, or not, and replace the list of users who may post to it',
+        parameters=[ID],
+        request=AccountAccessSerializer,
+        responses={200: AccountAccessSerializer, 404: ErrorSerializer},
+    )
+    @action(detail=True, methods=['get', 'put'], url_path='access', permission_classes=[CanManageAccess])
+    def access(self, request, pk):
+        if request.method == 'PUT':
+            data = validated(AccountAccessSerializer, request.data)
+            return Response(access.set_access(pk, data['restricted'], data['users']))
+        return Response(access.get_access(pk))
 
     @extend_schema(
         summary='Retire an account that holds no money; it keeps its history and takes no new lines',
@@ -275,8 +307,94 @@ class EntryViewSet(IntegerIds, viewsets.GenericViewSet):
     @idempotent
     def reversal(self, request, pk):
         data = validated(ReversalRequestSerializer, request.data)
+        approvals.refuse_reversal_of_own_entry(pk, request.user)
         reversal = ledger.reverse_entry(pk, memo=data.get('memo'), posted_by=request.user)
         return Response(JournalEntrySerializer(self.get_entry(reversal.pk)).data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema_view(
+    list=extend_schema(
+        summary="List draft entries, oldest first; status=pending is the approver's queue",
+        parameters=[DraftQuerySerializer],
+    ),
+    retrieve=extend_schema(
+        summary='Read a draft', parameters=[ID], responses={200: DraftEntrySerializer, 404: ErrorSerializer}
+    ),
+    create=extend_schema(
+        summary='Prepare a draft entry; it posts nothing',
+        parameters=[IDEMPOTENCY_KEY],
+        request=EntryRequestSerializer,
+        responses={201: DraftEntrySerializer, 403: ErrorSerializer, 404: ErrorSerializer, 422: ErrorSerializer},
+    ),
+    approve=extend_schema(
+        summary='Approve a draft prepared by someone else: this posts the journal entry',
+        parameters=[ID, IDEMPOTENCY_KEY],
+        request=ApprovalSerializer,
+        responses={200: DraftEntrySerializer, 403: ErrorSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+    reject=extend_schema(
+        summary='Reject a draft; nothing is posted',
+        parameters=[ID],
+        request=DecisionNoteSerializer,
+        responses={200: DraftEntrySerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+    withdraw=extend_schema(
+        summary='Withdraw a draft you prepared',
+        parameters=[ID],
+        request=None,
+        responses={200: DraftEntrySerializer, 403: ErrorSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+)
+class DraftViewSet(IntegerIds, viewsets.GenericViewSet):
+    serializer_class = DraftEntrySerializer
+    pagination_class = OldestFirst
+    permission_classes = [CanPrepare]
+
+    def get_draft(self, pk):
+        try:
+            return DraftEntry.objects.prefetch_related('lines').get(pk=pk)
+        except DraftEntry.DoesNotExist:
+            raise DraftNotFound(pk)
+
+    def list(self, request):
+        drafts = DraftEntry.objects.prefetch_related('lines')
+        wanted = validated(DraftQuerySerializer, request.query_params).get('status')
+        if wanted:
+            drafts = drafts.filter(status=wanted)
+        page = self.paginate_queryset(drafts)
+        return self.get_paginated_response(DraftEntrySerializer(page, many=True).data)
+
+    def retrieve(self, request, pk):
+        return Response(DraftEntrySerializer(self.get_draft(pk)).data)
+
+    @idempotent
+    def create(self, request):
+        data = validated(EntryRequestSerializer, request.data)
+        draft = approvals.prepare_draft(
+            [(line['account'], line['debit_minor'], line['credit_minor']) for line in data['lines']],
+            memo=data['memo'],
+            prepared_by=request.user,
+            entry_date=data.get('entry_date'),
+        )
+        return Response(DraftEntrySerializer(self.get_draft(draft.pk)).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], permission_classes=[CanApprove])
+    @idempotent
+    def approve(self, request, pk):
+        data = validated(ApprovalSerializer, request.data)
+        approvals.approve_draft(pk, request.user, entry_date=data.get('entry_date'), note=data['note'])
+        return Response(DraftEntrySerializer(self.get_draft(pk)).data)
+
+    @action(detail=True, methods=['post'], permission_classes=[CanApprove])
+    def reject(self, request, pk):
+        data = validated(DecisionNoteSerializer, request.data)
+        approvals.reject_draft(pk, request.user, note=data['note'])
+        return Response(DraftEntrySerializer(self.get_draft(pk)).data)
+
+    @action(detail=True, methods=['post'])
+    def withdraw(self, request, pk):
+        approvals.withdraw_draft(pk, request.user)
+        return Response(DraftEntrySerializer(self.get_draft(pk)).data)
 
 
 @extend_schema_view(

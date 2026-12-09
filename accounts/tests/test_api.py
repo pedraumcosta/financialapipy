@@ -600,6 +600,12 @@ def test_openapi_schema_is_generated(api_client, anonymous_client):
         '/api/v1/periods/{id}',
         '/api/v1/periods/{id}/close',
         '/api/v1/periods/{id}/reopen',
+        '/api/v1/accounts/{id}/access',
+        '/api/v1/drafts',
+        '/api/v1/drafts/{id}',
+        '/api/v1/drafts/{id}/approve',
+        '/api/v1/drafts/{id}/reject',
+        '/api/v1/drafts/{id}/withdraw',
     }
     post_entry = schema['paths']['/api/v1/entries']['post']
     assert 'Idempotency-Key' in [parameter['name'] for parameter in post_entry['parameters']]

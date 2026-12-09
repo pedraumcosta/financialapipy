@@ -12,6 +12,7 @@ router.register('accounts', views.AccountViewSet, basename='account')
 router.register('transfers', views.TransferViewSet, basename='transfer')
 router.register('entries', views.EntryViewSet, basename='entry')
 router.register('periods', views.PeriodViewSet, basename='period')
+router.register('drafts', views.DraftViewSet, basename='draft')
 
 urlpatterns = [
     path('api/v1/', include(router.urls)),

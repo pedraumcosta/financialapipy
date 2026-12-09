@@ -101,6 +101,9 @@ def close_period(period_id, closed_by=None, transfer_income=False):
                     memo=f'Close of {period.name}: income to retained earnings',
                     entry_date=period.end_date,
                     posted_by=closed_by,
+                    # The close is a system operation: it sweeps every income
+                    # account, whoever is allowed to post to each.
+                    enforce_access=False,
                 )
         period.closed_at = timezone.now()
         period.closed_by = closed_by
@@ -130,6 +133,7 @@ def reopen_period(period_id, reopened_by=None):
                 memo=f'Reopening of {period.name}: closing entry reversed',
                 posted_by=reopened_by,
                 entry_date=period.end_date,
+                enforce_access=False,
             )
         PeriodEvent.objects.create(period=period, action=PeriodEvent.Action.REOPENED, by=reopened_by)
         return period

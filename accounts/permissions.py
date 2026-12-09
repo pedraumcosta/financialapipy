@@ -5,6 +5,12 @@ which is granted to a user or to a group in the admin:
     accounts.post_entries     open accounts, post entries and transfers, import bank feeds
     accounts.reverse_entries  reverse a posted entry
     accounts.close_periods    create, close and reopen accounting periods
+    accounts.prepare_entries  prepare draft entries, which post nothing
+    accounts.approve_entries  approve or reject drafts prepared by someone else
+    accounts.manage_account_access  restrict an account and choose who may post to it
+
+accounts.post_entries posts without an approval. Where every entry must be
+approved, grant prepare_entries and approve_entries and leave it out.
 
 They are separate so that the person who prepares entries need not be the
 person who can undo them.
@@ -29,7 +35,13 @@ def read_or(permission):
 
 
 CLOSE_PERIODS = 'accounts.close_periods'
+PREPARE_ENTRIES = 'accounts.prepare_entries'
+APPROVE_ENTRIES = 'accounts.approve_entries'
+MANAGE_ACCOUNT_ACCESS = 'accounts.manage_account_access'
 
 CanPost = read_or(POST_ENTRIES)
 CanClosePeriods = read_or(CLOSE_PERIODS)
+CanPrepare = read_or(PREPARE_ENTRIES)
+CanApprove = read_or(APPROVE_ENTRIES)
+CanManageAccess = read_or(MANAGE_ACCOUNT_ACCESS)
 CanReverse = read_or(REVERSE_ENTRIES)

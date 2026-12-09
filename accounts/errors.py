@@ -101,3 +101,30 @@ class InvalidPeriod(DomainError):
 
 class AccountClosed(DomainError):
     code = 'account_closed'
+
+
+class DraftNotFound(DomainError):
+    code = 'draft_not_found'
+
+    def __init__(self, draft_id):
+        super().__init__(f'Draft entry {draft_id} does not exist.')
+
+
+class DraftAlreadyDecided(DomainError):
+    code = 'draft_already_decided'
+
+
+class SelfApproval(DomainError):
+    code = 'self_approval'
+
+
+class SelfReversal(DomainError):
+    code = 'self_reversal'
+
+
+class NotThePreparer(DomainError):
+    code = 'not_the_preparer'
+
+
+class AccountForbidden(DomainError):
+    code = 'account_forbidden'

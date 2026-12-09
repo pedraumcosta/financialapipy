@@ -44,6 +44,8 @@ class Account(models.Model):
     type = models.CharField(max_length=9, choices=AccountType.choices, default=AccountType.ASSET)
     balance_minor = models.BigIntegerField(default=0, validators=[MinValueValidator(0)])
     currency = models.CharField(max_length=3, default='USD', validators=[validate_currency_code])
+    # When set, only the users listed in AccountAccess may post to it.
+    restricted = models.BooleanField(default=False)
     # Set when the account is retired. A closed account keeps its history and
     # takes no new lines; the database refuses them.
     closed_at = models.DateTimeField(null=True, blank=True)
@@ -97,6 +99,15 @@ class JournalEntry(models.Model):
     # runs for no user. PROTECT, not SET_NULL: clearing it would be an UPDATE
     # of a posted entry, which the journal refuses.
     posted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='+',
+    )
+    # Who drafted it, when it was posted by an approval. NULL on an entry
+    # that was posted directly.
+    prepared_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
         blank=True,
@@ -340,3 +351,101 @@ class PeriodEvent(models.Model):
 
     class Meta:
         db_table = 'accounting_period_event'
+
+
+class AccountAccess(models.Model):
+    """One user who may post to one restricted account."""
+
+    account = models.ForeignKey(Account, on_delete=models.CASCADE, related_name='access')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+
+    class Meta:
+        db_table = 'account_access'
+        permissions = [
+            ('manage_account_access', 'Can restrict accounts and choose who may post to them'),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=['account', 'user'], name='account_access_unique'),
+        ]
+
+
+class DraftEntry(models.Model):
+    """
+    An entry that someone prepared and that is not in the journal. It moves
+    no money and appears in no balance. Approving it posts a journal entry;
+    the approval is the posting event. Unlike the journal, a draft's row is
+    updated, once, when it is decided.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'pending'
+        APPROVED = 'approved'
+        REJECTED = 'rejected'
+        WITHDRAWN = 'withdrawn'
+
+    memo = models.TextField()
+    entry_date = models.DateField()
+    status = models.CharField(max_length=9, choices=Status.choices, default=Status.PENDING)
+    prepared_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+')
+    prepared_at = models.DateTimeField(auto_now_add=True)
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='+',
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.TextField(blank=True)
+    # The journal entry the approval posted.
+    entry = models.OneToOneField(
+        JournalEntry,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='draft',
+    )
+
+    class Meta:
+        db_table = 'draft_entry'
+        permissions = [
+            ('prepare_entries', 'Can prepare draft entries for approval'),
+            ('approve_entries', 'Can approve or reject draft entries prepared by others'),
+        ]
+        constraints = [
+            # Approved exactly when it has an entry; decided exactly when someone decided.
+            models.CheckConstraint(
+                condition=Q(status='approved', entry__isnull=False) | (~Q(status='approved') & Q(entry__isnull=True)),
+                name='draft_entry_approved_has_an_entry',
+            ),
+            models.CheckConstraint(
+                condition=Q(status='pending', decided_at__isnull=True)
+                | (~Q(status='pending') & Q(decided_at__isnull=False)),
+                name='draft_entry_decided_has_a_time',
+            ),
+            # The person who prepared it is not the person who approved it.
+            models.CheckConstraint(
+                condition=~Q(status='approved') | ~Q(decided_by=F('prepared_by')),
+                name='draft_entry_not_approved_by_its_preparer',
+            ),
+        ]
+        indexes = [
+            # The approver's queue: pending drafts, oldest first.
+            models.Index(fields=['id'], name='draft_entry_pending', condition=Q(status='pending')),
+        ]
+
+
+class DraftLine(models.Model):
+    draft = models.ForeignKey(DraftEntry, on_delete=models.CASCADE, related_name='lines')
+    account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='+')
+    debit_minor = models.BigIntegerField(default=0)
+    credit_minor = models.BigIntegerField(default=0)
+
+    class Meta:
+        db_table = 'draft_line'
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(debit_minor__gt=0, credit_minor=0) | Q(debit_minor=0, credit_minor__gt=0),
+                name='draft_line_has_exactly_one_side',
+            ),
+        ]
