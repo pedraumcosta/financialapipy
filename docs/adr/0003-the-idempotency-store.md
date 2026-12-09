@@ -51,7 +51,7 @@ A 400 for a body that could not be read is not stored, and neither is a 5xx.
 ## Consequences
 
 - The header is optional. A request without it behaves as before.
-- Keys are global until there is authentication. In milestone 4 a key should belong to the user who sent it; today one client could replay another's response by guessing its key and its body.
+- A key belongs to the user who sent it (since milestone 4: the key is unique per user, and the lock name includes the user). As first written, in milestone 3, the API had no users and keys were global.
 - Keys older than 48 hours are ignored and overwritten on use. `manage.py purge_idempotency_keys` deletes them; nothing schedules it yet.
 - The bank-feed import does not use the header. It is idempotent by its data: the bank's own id for each line, unique per bank account.
 - Every stored response is a row and a JSON body. At volume the table needs the purge to run, and possibly partitioning by day.

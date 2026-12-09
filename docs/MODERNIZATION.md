@@ -9,6 +9,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 5. [Deliberately missing after milestone 1](#5-deliberately-missing-after-milestone-1)
 6. [Milestone 2: the ledger](#6-milestone-2-the-ledger)
 7. [Milestone 3: idempotency and the bank feed](#7-milestone-3-idempotency-and-the-bank-feed)
+8. [Milestone 4: the API](#8-milestone-4-the-api)
 
 ## 1. Defects in the 2021 code
 
@@ -167,7 +168,7 @@ Each defect was checked by reading the source. Those marked **reproduced** were 
 | **M1** (merged, pull request 1) | Python 3.12, Django 5.2 LTS, PostgreSQL 16, settings from the environment, pytest-django, CI. Money as integer minor units with a currency. Atomic, locked, recorded transfer behind `POST /api/v1/transfers`. Balance writable only through a transfer. |
 | **M2** (section 6) | Double-entry ledger: journal entries and lines, balanced-entry enforcement, immutable entries with reversal, opening-balance migration, trial balance. |
 | **M3** (section 7) | Idempotency keys on posting endpoints, a deduplicating bank-transaction import, one Celery task run on commit. |
-| **M4** | DRF viewsets and routers, auth and permissions, pagination, transaction search. |
+| **M4** (section 8) | DRF viewsets and routers, auth and permissions, pagination, transaction search. |
 | **M5** | Lint and type gates in CI, Dockerfile, README rewritten, further decision records. |
 
 ## 3. Concurrency: measured results
@@ -342,3 +343,57 @@ Tests: 155, up from 119.
 - **Matching is the simplest rule that works**: one bank line to one entry, exact amount. No many-to-one, no tolerance, no suggestions for a person to confirm, and one query per unmatched line.
 - **No retry policy, no dead-letter handling, no monitoring** of the task. Late acknowledgement is on, so a task whose worker dies is delivered again.
 - **Posting from a bank line.** An unmatched line does not create an entry.
+
+## 8. Milestone 4: the API
+
+Branch `modernize/m4-api`.
+
+### What changed
+
+- **Viewsets and a router** replace the function views for accounts, transfers and entries. Writes still go through the use cases: the viewsets do not use DRF's create and destroy mixins, because opening an account may post an entry and deleting one has rules. Actions that are not CRUD are routes of their own (`/entries/<id>/reversal`, `/accounts/<id>/bank-transactions`). A trailing slash is optional everywhere.
+- **Authentication**: a token for programs, the session for the browsable API. Nothing is public. This closes the first item of section 5.
+- **Permissions**: reading needs a login. `accounts.post_entries` and `accounts.reverse_entries` are separate Django permissions, so the person who prepares entries need not be the one who can undo them.
+- **Idempotency keys belong to a user.** The table gained a user column and the key is unique per user. Keys stored before had no user and are deleted by migration `0012`; a request first sent before that deploy and repeated after it would run twice.
+- **Cursor pagination on every list**, ordered by primary key. The account list was a bare JSON array and is now a page.
+- **The journal over HTTP**: list, read, post a general entry, reverse. No update or delete route exists.
+- **Search** on `GET /api/v1/entries`: memo substring, account, amount range, date range. Account and amount are tested on the same line with `EXISTS`, not a join, so an entry is returned once.
+- **One error path.** A view lets a `DomainError` escape and DRF's exception handler turns it into `{code, detail}` with the right status. The idempotency wrapper catches it first so that a refusal can be stored.
+- **Reading transfers and bank lines**, which had no `GET`.
+
+### The search index, and what the test found
+
+The first version put a trigram GIN index on `memo` and filtered with the ORM's `memo__icontains`. `test_search_uses_the_index` reads the plan, and it failed: the plan was a sequential scan even with sequential scans disabled. Django compiles `icontains` on PostgreSQL to `UPPER(memo) LIKE UPPER('%rent%')`, and an index on `memo` cannot serve a comparison on `UPPER(memo)`. The index is now on the expression `UPPER(memo)`.
+
+Trigram was chosen over full-text search because the question users ask of a memo is "contains this string", including fragments of invoice numbers and references, which full-text search does not match. The cost is the three-character minimum on `q`: a pattern shorter than one trigram cannot use the index.
+
+### Measured
+
+On 2026-12-09, PostgreSQL 16 in Docker, 300,000 entries with two lines each, loaded with SQL. Execution time from `EXPLAIN ANALYZE`, best of five, for the query the list endpoint runs (the filter, newest first, one page).
+
+| Query | With the index | Index dropped |
+|---|---|---|
+| `q` matching 1 entry | 1.21 ms, bitmap scan of the trigram index | 40.31 ms, parallel sequential scan |
+| `q` matching 111 entries | 2.81 ms, bitmap scan of the trigram index | 38.17 ms, parallel sequential scan |
+| `q` matching 37,500 entries (one in eight) | 0.14 ms, walks the primary key backwards and stops at a full page | 38.39 ms, parallel sequential scan |
+
+In the third row the planner does not use the trigram index, and is right not to: with one entry in eight matching, reading the newest rows until 50 match is cheaper. With the index dropped it loses that plan as well. An expression index also gives the planner statistics on `UPPER(memo)`, and without them it could no longer tell that the pattern was common.
+
+Paging, same table:
+
+| Page | Time |
+|---|---|
+| By cursor, 280,000 rows deep (`id < 20000 ORDER BY id DESC LIMIT 50`) | 0.01 ms |
+| The same page by `OFFSET 280000` | 22.03 ms |
+
+The entry list runs 2 queries for a page of any size (the entries with their reversals, then all their lines); a test holds that number. Tests: 202, up from 155.
+
+### Deliberately missing after milestone 4
+
+- **No OpenAPI description.** The README is the reference.
+- **Permissions are global.** No tenants, no entities, no per-account rights, and no rule that the user who posts an entry cannot be the one who reverses it; the two permissions only make that separation possible.
+- **No approval step.** An entry is posted the moment it is sent. There is no draft state and no second person.
+- **No audit of who posted what.** An entry does not record its user.
+- **Token handling is the minimum**: one token per user, no expiry, no rotation, created from the command line.
+- **No rate limiting.**
+- **The amount filter has no index.** It is a range test on the lines of each candidate entry. Combined with `q`, `account` or a date range it is cheap; alone on a large journal it scans.
+- **Search is on the memo only**, not on account names or bank descriptions, and there is no ranking.
