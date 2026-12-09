@@ -37,6 +37,8 @@ files = [
     "accounts/approvals.py",
     "accounts/access.py",
     "accounts/receivables.py",
+    "accounts/rates.py",
+    "accounts/fx.py",
 ]
 check_untyped_defs = true
 warn_unused_ignores = true

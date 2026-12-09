@@ -21,7 +21,7 @@ Questions: `pcosta@gmail.com`.
 | The secret key was in the repository. Django 1.11 had been out of support since 2020. | Settings from the environment; the app refuses to start without a key. Python 3.12, Django 5.2 LTS, PostgreSQL 16. | `financial_services/settings.py` |
 | No CI, no container, tests on Django's runner. | 215 tests on pytest; CI runs lint, the formatter, a type check of the service layer, the deployment checklist with warnings as errors, a validation of the generated OpenAPI description, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
 
-What it still is not: a product. There is no currency conversion and no consolidated report yet. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
+What it still is not: a product. Rates are not fetched from anywhere, and consolidation is the minimum. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
 
 ## Run it
 
@@ -148,6 +148,11 @@ A trailing slash is optional on every path.
 | GET | `/api/v1/aging` | optional query `kind` (default `receivable`), `as_of` | 200, outstanding per party by days past due | 400 |
 | GET, POST | `/api/v1/entities` | `code`, `name`, optional `base_currency`, `parent` | 200, 201 | 400, 404 |
 | POST | `/api/v1/transfers/intercompany` | `from_account`, `to_account`, `amount_minor` | 201, the transfer | 400, 404, 409, 422 |
+| GET, POST | `/api/v1/currencies` | `code`, optional `name`, `exponent` | 200 | 400 |
+| GET, POST | `/api/v1/exchange-rates` | `from_currency`, `to_currency`, `as_of`, `rate` | 200 | 400 |
+| POST | `/api/v1/exchanges` | `from_account`, `to_account`, `from_amount_minor`, `to_amount_minor` | 201, the entry | 400, 404, 409, 422 |
+| POST | `/api/v1/entities/<id>/revalue` | optional `as_of` | 200, the entry posted or `null` | 404, 422 |
+| GET | `/api/v1/entities/<id>/consolidation` | optional query `as_of`, `currency` | 200, the group as one | 404, 422 |
 | GET | `/api/v1/trial-balance` | optional query `as_of=YYYY-MM-DD`, `entity` | 200, debits and credits per account | 400 |
 
 There is no `PUT`, `PATCH` or `DELETE` on an entry or a transfer. The journal is append-only, in the API and in the database; a mistake is corrected with a reversal.
@@ -176,7 +181,7 @@ curl -X POST http://localhost:8000/api/v1/transfers \
 {"id": 1, "from_account": 1, "to_account": 2, "amount_minor": 2500, "currency": "USD", "entry": 3, "created_at": "2026-12-05T00:13:02.564016Z"}
 ```
 
-Any other movement is posted as an entry. Its debits must equal its credits in each currency:
+Any other movement is posted as an entry. Its debits must equal its credits (within each entity, in the entity's base currency, when it spans more than one):
 ```
 curl -X POST http://localhost:8000/api/v1/entries \
      -H 'Authorization: Token <token>' -H 'Content-Type: application/json' \
@@ -212,6 +217,23 @@ curl -X POST http://localhost:8000/api/v1/transfers/intercompany \
      -d '{"from_account": 1, "to_account": 12, "amount_minor": 5000}'
 ```
 It posts one entry of four lines. Besides the two bank accounts, each entity gets a line on its intercompany account for the other (`IC-<code>-<currency>`), which holds what the other owes it: after the transfer above one reads 5,000 and its mirror -5,000. `GET /api/v1/trial-balance?entity=2` reports one entity. The design is in [docs/adr/0008-entities-and-intercompany.md](docs/adr/0008-entities-and-intercompany.md).
+
+### Currencies
+An entity keeps its books in its base currency. An account can be in another. Each line of an entry then has two amounts: `debit_minor` or `credit_minor`, in the account's currency, and `debit_base` or `credit_base`, what that was worth in the entity's base currency. An entry must balance in base amounts.
+
+Rates are stored with the date they apply from, and the rate of a date is the latest one on or before it:
+```
+curl -X POST http://localhost:8000/api/v1/exchange-rates \
+     -H 'Authorization: Token <token>' -H 'Content-Type: application/json' \
+     -d '{"from_currency": "EUR", "to_currency": "USD", "as_of": "2026-01-01", "rate": "1.10"}'
+```
+With no rate for a currency, an entry that needs one is refused (422 `rate_not_found`). Currencies have two decimal places unless ISO 4217 says otherwise (the yen has none) or `POST /api/v1/currencies` sets `exponent`.
+
+- **Exchange** money between two accounts of an entity: `POST /api/v1/exchanges` with the amount that leaves one and the amount that arrives in the other.
+- **Revalue** an entity's foreign balances at the rate of a date: `POST /api/v1/entities/<id>/revalue`. One entry adjusts what each is worth in the base currency against `FX-GAIN` or `FX-LOSS`. The balances themselves do not change.
+- **Consolidate** an entity and its subsidiaries: `GET /api/v1/entities/<id>/consolidation?currency=USD`. A report in one currency, with what the group's members owe each other removed, and the translation adjustment on its own line.
+
+The design is in [docs/adr/0009-currencies-revaluation-and-consolidation.md](docs/adr/0009-currencies-revaluation-and-consolidation.md).
 
 ### Invoices, bills and payments
 An invoice to a customer is a document of kind `receivable`; a bill from a vendor is `payable`. A draft posts nothing. Issuing it dates it, gives an invoice the next number (numbers have no gaps) and posts its entry: a receivable debits `AR-<currency>` and credits the revenue account of each line.
@@ -298,6 +320,8 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 404 | `account_not_found`, `entry_not_found`, `period_not_found`, `entity_not_found` | An account, entry, period or entity in the URL or the body does not exist. |
 | 409 | `account_code_taken` | The entity already has an account with that code. |
 | 422 | `different_entities`, `same_entity` | A transfer was asked across entities, or an intercompany transfer within one. |
+| 422 | `rate_not_found` | An amount had to be converted and no exchange rate is stored for the date. |
+| 422 | `invalid_exchange` | An exchange between accounts in one currency, or of two entities, or of nothing. |
 | 409 | `insufficient_funds` | The entry would take an account below zero. |
 | 409 | `account_not_empty`, `account_has_history` | The account cannot be deleted in its current state. |
 | 409 | `entry_already_reversed` | The entry has a reversal already. |
@@ -318,11 +342,11 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 409 | `idempotency_key_in_use` | A request with this key is still being processed. |
 | 422 | `invalid_amount` | `amount_minor` is not a positive integer. |
 | 422 | `same_account` | `from_account` and `to_account` are the same account. |
-| 422 | `currency_mismatch` | The two accounts are in different currencies. |
+| 422 | `currency_mismatch` | The two accounts of a transfer are in different currencies; use an exchange. |
 | 422 | `not_an_asset_account` | A transfer names an account that is not an asset account. |
 | 422 | `not_a_bank_account` | A bank feed was sent for an account that is not an asset account. |
 | 422 | `invalid_entry` | An entry has fewer than two lines, or a line that is not exactly one of debit and credit. |
-| 422 | `unbalanced_entry` | The debits and credits of an entry are not equal in each currency. |
+| 422 | `unbalanced_entry` | The debits and credits of an entry are not equal within each entity, in its base currency. |
 | 422 | `idempotency_key_reused` | This key was already used for a different request. |
 
 The trial balance lists, for every account, the total of its debit lines and of its credit lines, with a total per currency. `balanced` is true when debits equal credits in every currency, which the database guarantees for anything posted through it:
@@ -338,7 +362,8 @@ The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 
 ## Limitations
 - Periods exist, but there is no fiscal calendar, and a close only locks: it does not check that the period reconciles.
-- Entities share users, permissions and accounting periods. There is no consolidated report and no currency conversion yet.
+- Entities share users, permissions and accounting periods.
+- Exchange rates are entered by hand. Consolidation is a report with intercompany balances removed and a translation adjustment; it does not handle minority interests or intercompany revenue.
 - Receivables and payables are the minimum: no tax, credit notes, money on account or reminders.
 - Approval is one step by one person: no chains, no amount thresholds. Account restrictions cover posting, not reading.
 - Without an `Idempotency-Key`, a request that is sent twice is executed twice.

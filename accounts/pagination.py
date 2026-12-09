@@ -21,3 +21,7 @@ class NewestFirst(IdCursorPagination):
 
 class OldestFirst(IdCursorPagination):
     ordering = 'id'
+
+
+class ByCode(IdCursorPagination):
+    ordering = 'code'

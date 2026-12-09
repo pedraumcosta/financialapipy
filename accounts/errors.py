@@ -222,3 +222,11 @@ class SameEntity(DomainError):
 
 class AccountCodeTaken(DomainError):
     code = 'account_code_taken'
+
+
+class RateNotFound(DomainError):
+    code = 'rate_not_found'
+
+
+class InvalidExchange(DomainError):
+    code = 'invalid_exchange'

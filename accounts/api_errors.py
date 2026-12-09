@@ -22,6 +22,8 @@ ERROR_STATUS = {
     errors.EntityNotFound: status.HTTP_404_NOT_FOUND,
     errors.AccountCodeTaken: status.HTTP_409_CONFLICT,
     errors.DifferentEntities: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    errors.RateNotFound: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    errors.InvalidExchange: status.HTTP_422_UNPROCESSABLE_ENTITY,
     errors.SameEntity: status.HTTP_422_UNPROCESSABLE_ENTITY,
     errors.PartyNotFound: status.HTTP_404_NOT_FOUND,
     errors.InvoiceNotFound: status.HTTP_404_NOT_FOUND,

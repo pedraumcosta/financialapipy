@@ -193,9 +193,17 @@ class JournalLine(models.Model):
 
     entry = models.ForeignKey(JournalEntry, on_delete=models.PROTECT, related_name='lines')
     account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='lines')
+    # The amount in the account's own currency.
     debit_minor = models.BigIntegerField(default=0)
     credit_minor = models.BigIntegerField(default=0)
     currency = models.CharField(max_length=3)
+    # The same amount in the base currency of the account's entity, which is
+    # the currency the entity's books balance in. NULL means "the same as
+    # the amount above": true of every line on an account kept in the base
+    # currency, which is most lines. A revaluation line has a base amount
+    # and no amount in the account's currency.
+    debit_base = models.BigIntegerField(null=True, blank=True)
+    credit_base = models.BigIntegerField(null=True, blank=True)
 
     class Meta:
         db_table = 'journal_line'
@@ -204,10 +212,30 @@ class JournalLine(models.Model):
                 condition=Q(debit_minor__gte=0) & Q(credit_minor__gte=0),
                 name='journal_line_amounts_non_negative',
             ),
+            models.CheckConstraint(
+                # Spelled out with IS NOT NULL: a comparison with NULL is
+                # unknown, and a CHECK lets unknown through.
+                condition=Q(debit_base__isnull=True, credit_base__isnull=True)
+                | Q(debit_base__isnull=False, credit_base__isnull=False, debit_base__gte=0, credit_base__gte=0),
+                name='journal_line_base_both_or_neither',
+            ),
             # A CHECK sees one row. That an entry's debits equal its credits
             # is a rule about a group of rows; a constraint trigger holds it.
+            # A line is a debit or a credit: with no base amounts, exactly one
+            # of the two amounts is above zero; with them, one side is zero
+            # in both currencies and the other is above zero in at least one.
             models.CheckConstraint(
-                condition=Q(debit_minor__gt=0, credit_minor=0) | Q(debit_minor=0, credit_minor__gt=0),
+                condition=(
+                    Q(debit_base__isnull=True)
+                    & (Q(debit_minor__gt=0, credit_minor=0) | Q(debit_minor=0, credit_minor__gt=0))
+                )
+                | (
+                    Q(debit_base__isnull=False)
+                    & (
+                        (Q(credit_minor=0, credit_base=0) & (Q(debit_minor__gt=0) | Q(debit_base__gt=0)))
+                        | (Q(debit_minor=0, debit_base=0) & (Q(credit_minor__gt=0) | Q(credit_base__gt=0)))
+                    )
+                ),
                 name='journal_line_has_exactly_one_side',
             ),
         ]
@@ -748,4 +776,42 @@ class PaymentApplication(models.Model):
         constraints = [
             models.CheckConstraint(condition=Q(amount_minor__gt=0), name='payment_application_amount_positive'),
             models.UniqueConstraint(fields=['payment', 'invoice'], name='payment_applied_to_an_invoice_once'),
+        ]
+
+
+class Currency(models.Model):
+    """
+    A currency whose minor unit is not a hundredth: the yen has none, the
+    Bahraini dinar has a thousandth. A currency with no row here has two
+    decimal places, or what accounts.rates knows about it from ISO 4217.
+    """
+
+    code = models.CharField(max_length=3, primary_key=True, validators=[validate_currency_code])
+    name = models.CharField(max_length=64, blank=True)
+    # Decimal places of the minor unit: amount_minor = amount * 10 ** exponent.
+    exponent = models.PositiveSmallIntegerField(default=2)
+
+    class Meta:
+        db_table = 'currency'
+        constraints = [
+            models.CheckConstraint(condition=Q(exponent__lte=6), name='currency_exponent_at_most_six'),
+        ]
+
+
+class ExchangeRate(models.Model):
+    """One major unit of `from_currency` is worth `rate` major units of `to_currency`, from `as_of` on."""
+
+    from_currency = models.CharField(max_length=3, validators=[validate_currency_code])
+    to_currency = models.CharField(max_length=3, validators=[validate_currency_code])
+    as_of = models.DateField()
+    rate = models.DecimalField(max_digits=24, decimal_places=12)
+
+    class Meta:
+        db_table = 'exchange_rate'
+        constraints = [
+            models.UniqueConstraint(fields=['from_currency', 'to_currency', 'as_of'], name='exchange_rate_unique'),
+            models.CheckConstraint(condition=Q(rate__gt=0), name='exchange_rate_positive'),
+            models.CheckConstraint(
+                condition=~Q(from_currency=F('to_currency')), name='exchange_rate_between_two_currencies'
+            ),
         ]

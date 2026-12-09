@@ -9,6 +9,7 @@ database rules are marked transaction=True.
 """
 
 import threading
+from decimal import Decimal
 
 import pytest
 from django.core.management import CommandError, call_command
@@ -17,7 +18,7 @@ from django.utils import timezone
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from accounts import ledger
+from accounts import ledger, rates
 from accounts.ledger import credit, debit
 from accounts.models import Account, JournalEntry, JournalLine, Transfer, default_entity
 from accounts.usecases import (
@@ -26,6 +27,7 @@ from accounts.usecases import (
     EntryNotFound,
     InsufficientFunds,
     InvalidEntry,
+    RateNotFound,
     UnbalancedEntry,
     open_account,
     transfer,
@@ -135,11 +137,19 @@ def test_entry_with_unequal_debits_and_credits_is_refused(casper, basil):
     assert balances(casper, basil) == [100000, 65025]
 
 
-def test_an_entry_must_balance_in_each_currency(casper):
+def test_an_entry_in_two_currencies_needs_a_rate_and_must_balance_at_it(casper):
     euros = Account.objects.create(name='Euros', currency='EUR')
+    lines = [debit(euros.pk, 10000), credit(casper.pk, 10000)]
 
-    with pytest.raises(UnbalancedEntry):
-        ledger.post_entry([debit(euros.pk, 10000), credit(casper.pk, 10000)], memo='Free conversion')
+    # The books are in dollars; without a rate the euro line has no value in them.
+    with pytest.raises(RateNotFound):
+        ledger.post_entry(lines, memo='Free conversion')
+
+    # With one, 100.00 euros are 110.00 dollars, and the entry is 10.00 out.
+    rates.set_rate('EUR', 'USD', timezone.localdate(), Decimal('1.10'))
+    with pytest.raises(UnbalancedEntry, match='base currency'):
+        ledger.post_entry(lines, memo='Free conversion')
+    ledger.post_entry([debit(euros.pk, 10000), credit(casper.pk, 11000)], memo='At the rate')
 
 
 @pytest.mark.django_db(transaction=True)
@@ -326,6 +336,7 @@ def test_account_balance_equals_sum_of_its_lines(moves):
 
 
 def test_trial_balance_debits_equal_credits(casper, basil):
+    rates.set_rate('EUR', 'USD', timezone.localdate(), Decimal('1.10'))
     euros = open_account('Euros', currency='EUR', balance_minor=5000)
     transfer(casper.pk, basil.pk, 10000)
     ledger.reverse_entry(transfer(basil.pk, casper.pk, 2500).entry_id)
@@ -336,6 +347,10 @@ def test_trial_balance_debits_equal_credits(casper, basil):
     assert report['totals'] == [
         {'entity': default_entity().pk, 'currency': 'EUR', 'debit_minor': 5000, 'credit_minor': 5000},
         {'entity': default_entity().pk, 'currency': 'USD', 'debit_minor': 180025, 'credit_minor': 180025},
+    ]
+    # The books balance in the base currency: the euros are in there at 1.10.
+    assert report['base_totals'] == [
+        {'entity': default_entity().pk, 'currency': 'USD', 'debit_base': 185525, 'credit_base': 185525},
     ]
     by_id = {account.pk: account for account in report['accounts']}
     assert ledger.balance_from_lines(by_id[casper.pk]) == 90000

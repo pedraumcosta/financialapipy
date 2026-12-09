@@ -23,6 +23,7 @@ from accounts.errors import (  # noqa: F401  (the errors are part of this module
     NotABankAccount,
     NotAnAssetAccount,
     PeriodClosed,
+    RateNotFound,
     SameAccount,
     SameEntity,
     UnbalancedEntry,

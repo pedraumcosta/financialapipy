@@ -1,9 +1,11 @@
+from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
-from accounts import access, approvals, bank, ledger, periods, receivables
+from accounts import access, approvals, bank, fx, ledger, periods, rates, receivables
 from accounts.errors import (
     DraftNotFound,
     EntityNotFound,
@@ -19,15 +21,17 @@ from accounts.models import (
     AccountingPeriod,
     BankMatch,
     BankTransaction,
+    Currency,
     DraftEntry,
     Entity,
+    ExchangeRate,
     Invoice,
     JournalEntry,
     Party,
     Payment,
     Transfer,
 )
-from accounts.pagination import NewestFirst, OldestFirst
+from accounts.pagination import ByCode, NewestFirst, OldestFirst
 from accounts.permissions import (
     CanApprove,
     CanClosePeriods,
@@ -46,12 +50,16 @@ from accounts.serializers import (
     AgingQuerySerializer,
     AgingSerializer,
     ApprovalSerializer,
+    AsOfSerializer,
     BankImportResultSerializer,
     BankImportSerializer,
     BankMatchQuerySerializer,
     BankMatchSerializer,
     BankTransactionQuerySerializer,
     BankTransactionSerializer,
+    ConsolidationQuerySerializer,
+    ConsolidationSerializer,
+    CurrencySerializer,
     DecisionNoteSerializer,
     DraftEntrySerializer,
     DraftQuerySerializer,
@@ -59,6 +67,9 @@ from accounts.serializers import (
     EntryRequestSerializer,
     EntrySearchSerializer,
     ErrorSerializer,
+    ExchangeRateQuerySerializer,
+    ExchangeRateSerializer,
+    ExchangeRequestSerializer,
     InvoiceQuerySerializer,
     InvoiceRequestSerializer,
     InvoiceSerializer,
@@ -72,6 +83,7 @@ from accounts.serializers import (
     PeriodSerializer,
     PostedFromBankLineSerializer,
     PostFromBankLineSerializer,
+    RevaluationSerializer,
     ReversalRequestSerializer,
     SuggestedSerializer,
     TransferRequestSerializer,
@@ -809,6 +821,92 @@ class EntityViewSet(IntegerIds, mixins.ListModelMixin, viewsets.GenericViewSet):
         data = validated(EntitySerializer, request.data)
         entity = create_entity(data['code'], data['name'], data.get('base_currency', 'USD'), data.get('parent_id'))
         return Response(EntitySerializer(entity).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(
+        summary="Bring the base value of the entity's foreign balances to the rate of a date",
+        parameters=[ID],
+        request=AsOfSerializer,
+        responses={200: RevaluationSerializer, 404: ErrorSerializer, 422: ErrorSerializer},
+    )
+    @action(detail=True, methods=['post'], permission_classes=[CanClosePeriods])
+    def revalue(self, request, pk):
+        as_of = validated(AsOfSerializer, request.data).get('as_of') or timezone.localdate()
+        entry = fx.revalue(pk, as_of=as_of, posted_by=request.user)
+        return Response({'as_of': as_of, 'entry': entry.pk if entry else None})
+
+    @extend_schema(
+        summary='The entity and its subsidiaries as one, in one currency, with intercompany balances removed',
+        parameters=[ID, ConsolidationQuerySerializer],
+        responses={200: ConsolidationSerializer, 404: ErrorSerializer, 422: ErrorSerializer},
+    )
+    @action(detail=True, methods=['get'])
+    def consolidation(self, request, pk):
+        query = validated(ConsolidationQuerySerializer, request.query_params)
+        report = fx.consolidate(pk, as_of=query.get('as_of'), currency=query.get('currency'))
+        return Response(ConsolidationSerializer(report).data)
+
+
+@extend_schema_view(
+    list=extend_schema(summary='List the currencies whose minor unit is set here'),
+    create=extend_schema(summary='Set the number of decimal places of a currency', responses={200: CurrencySerializer}),
+)
+class CurrencyViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
+    queryset = Currency.objects.all()
+    serializer_class = CurrencySerializer
+    pagination_class = ByCode
+    permission_classes = [CanManageEntities]
+
+    def create(self, request):
+        data = validated(CurrencySerializer, request.data)
+        currency, _ = Currency.objects.update_or_create(
+            code=data['code'], defaults={'name': data.get('name', ''), 'exponent': data.get('exponent', 2)}
+        )
+        return Response(CurrencySerializer(currency).data)
+
+
+@extend_schema_view(
+    list=extend_schema(summary='List exchange rates, newest first', parameters=[ExchangeRateQuerySerializer]),
+    create=extend_schema(
+        summary='Set the rate between two currencies from a date on', responses={200: ExchangeRateSerializer}
+    ),
+)
+class ExchangeRateViewSet(viewsets.GenericViewSet):
+    serializer_class = ExchangeRateSerializer
+    pagination_class = NewestFirst
+    permission_classes = [CanClosePeriods]
+
+    def list(self, request):
+        filters = validated(ExchangeRateQuerySerializer, request.query_params)
+        page = self.paginate_queryset(ExchangeRate.objects.filter(**filters))
+        return self.get_paginated_response(ExchangeRateSerializer(page, many=True).data)
+
+    def create(self, request):
+        data = validated(ExchangeRateSerializer, request.data)
+        stored = rates.set_rate(data['from_currency'], data['to_currency'], data['as_of'], data['rate'])
+        return Response(ExchangeRateSerializer(stored).data)
+
+
+@extend_schema(
+    summary='Exchange one currency for another between two asset accounts of an entity',
+    parameters=[IDEMPOTENCY_KEY],
+    request=ExchangeRequestSerializer,
+    responses={201: JournalEntrySerializer, **REFUSED},
+)
+class ExchangeView(APIView):
+    permission_classes = [CanPost]
+
+    @idempotent
+    def post(self, request):
+        data = validated(ExchangeRequestSerializer, request.data)
+        entry = fx.exchange(
+            data['from_account'],
+            data['to_account'],
+            data['from_amount_minor'],
+            data['to_amount_minor'],
+            posted_by=request.user,
+        )
+        entry = JournalEntry.objects.select_related('reversed_by').prefetch_related('lines').get(pk=entry.pk)
+        return Response(JournalEntrySerializer(entry).data, status=status.HTTP_201_CREATED)
 
 
 @extend_schema(

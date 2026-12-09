@@ -59,6 +59,20 @@ def retained_earnings_account(entity_id, currency):
     return account
 
 
+def closing_line(account_id, net_debit, net_debit_base):
+    """
+    The line that brings a balance to zero, in the account's currency and in
+    the base currency at once. The base amount is what the books carry, not
+    the balance at today's rate: income earned in a foreign currency was
+    recorded at the rates of the days it was earned.
+    """
+    same_sign = net_debit * net_debit_base >= 0
+    base = abs(net_debit_base) if same_sign else 0
+    if (net_debit or net_debit_base) > 0:
+        return ledger.Line(account_id, 0, abs(net_debit), 0, base)
+    return ledger.Line(account_id, abs(net_debit), 0, base, 0)
+
+
 def income_transfer_lines(period):
     """
     The lines that bring every revenue and expense account to zero as of the
@@ -67,21 +81,21 @@ def income_transfer_lines(period):
     """
     income_accounts = Account.objects.filter(type__in=[AccountType.REVENUE, AccountType.EXPENSE])
     lines = []
-    result_by_currency: dict[tuple[int, str], int] = {}
+    results: dict[tuple[int, str], list[int]] = {}
     for account in ledger.with_line_totals(income_accounts.order_by('pk'), as_of=period.end_date):
         net_debit = account.debit_minor - account.credit_minor
-        if net_debit == 0:
+        net_debit_base = account.debit_base - account.credit_base
+        if net_debit == 0 and net_debit_base == 0:
             continue
-        # The opposite of what the account holds.
-        lines.append(ledger.credit(account.pk, net_debit) if net_debit > 0 else ledger.debit(account.pk, -net_debit))
-        key = (account.entity_id, account.currency)
-        result_by_currency[key] = result_by_currency.get(key, 0) + net_debit
-    for (entity_id, currency), net_debit in sorted(result_by_currency.items()):
-        retained = retained_earnings_account(entity_id, currency)
-        if net_debit > 0:
-            lines.append(ledger.debit(retained.pk, net_debit))  # a loss
-        elif net_debit < 0:
-            lines.append(ledger.credit(retained.pk, -net_debit))  # a profit
+        lines.append(closing_line(account.pk, net_debit, net_debit_base))
+        result = results.setdefault((account.entity_id, account.currency), [0, 0])
+        result[0] += net_debit
+        result[1] += net_debit_base
+    for (entity_id, currency), (net_debit, net_debit_base) in sorted(results.items()):
+        if net_debit or net_debit_base:
+            retained = retained_earnings_account(entity_id, currency)
+            # The mirror of the closing lines: a net debit (a loss) is a debit to retained earnings.
+            lines.append(closing_line(retained.pk, -net_debit, -net_debit_base))
     return lines
 
 
