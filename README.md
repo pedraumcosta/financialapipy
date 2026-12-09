@@ -21,7 +21,7 @@ Questions: `pcosta@gmail.com`.
 | The secret key was in the repository. Django 1.11 had been out of support since 2020. | Settings from the environment; the app refuses to start without a key. Python 3.12, Django 5.2 LTS, PostgreSQL 16. | `financial_services/settings.py` |
 | No CI, no container, tests on Django's runner. | 215 tests on pytest; CI runs lint, the formatter, a type check of the service layer, the deployment checklist with warnings as errors, a validation of the generated OpenAPI description, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
 
-What it still is not: a product. There is no multi-entity or multi-currency consolidation, and no receivables or payables. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
+What it still is not: a product. There is one set of books in one currency at a time: no entities, no conversion, no consolidation. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
 
 ## Run it
 
@@ -137,6 +137,14 @@ A trailing slash is optional on every path.
 | POST | `/api/v1/periods` | `name`, `start_date`, `end_date` | 201, the period | 400, 409, 422 |
 | POST | `/api/v1/periods/<id>/close` | optional `transfer_income` (default false) | 200, the period | 404, 409 |
 | POST | `/api/v1/periods/<id>/reopen` | | 200, the period | 404, 409 |
+| GET, POST | `/api/v1/parties` | `kind` (`customer` or `vendor`), `name` | 200, 201 | 400 |
+| GET | `/api/v1/invoices`, `/api/v1/invoices/<id>` | optional query `kind`, `status`, `party` | 200 | 404 |
+| POST | `/api/v1/invoices` | `kind` (`receivable` or `payable`), `party`, `lines` (each `description`, `account`, `amount_minor`), optional `reference`, `issued_on`, `due_on`, `currency` | 201, a draft | 400, 404, 422 |
+| POST | `/api/v1/invoices/<id>/issue`, `/void` | optional `entry_date` on void | 200, the document | 404, 409 |
+| GET | `/api/v1/payments`, `/api/v1/payments/<id>` | | 200 | 404 |
+| POST | `/api/v1/payments` | `kind`, `party`, `bank_account`, `amount_minor`, `applications` (each `invoice`, `amount_minor`), optional `paid_on` | 201, the payment | 400, 404, 409, 422 |
+| POST | `/api/v1/payments/<id>/void` | optional `entry_date` | 200, the payment | 404, 409 |
+| GET | `/api/v1/aging` | optional query `kind` (default `receivable`), `as_of` | 200, outstanding per party by days past due | 400 |
 | GET | `/api/v1/trial-balance` | optional query `as_of=YYYY-MM-DD` | 200, debits and credits per account | 400 |
 
 There is no `PUT`, `PATCH` or `DELETE` on an entry or a transfer. The journal is append-only, in the API and in the database; a mistake is corrected with a reversal.
@@ -190,6 +198,22 @@ curl -X POST http://localhost:8000/api/v1/drafts/1/approve -H 'Authorization: To
 `GET /api/v1/drafts?status=pending` is the approver's queue. The ledger's rules are checked at the approval, against the accounts as they are then, so a draft can be refused for a balance that fell or a period that closed while it waited; it then stays pending. For a closed period the approver can send another `entry_date`. The posted entry has `posted_by` (the approver) and `prepared_by`. The design is in [docs/adr/0005-approvals-and-separation-of-duties.md](docs/adr/0005-approvals-and-separation-of-duties.md).
 
 An account can be restricted to named users with `PUT /api/v1/accounts/<id>/access` and `{"restricted": true, "users": [3, 4]}`. Anyone else who posts a line to it, by any route, gets 403 `account_forbidden`.
+
+### Invoices, bills and payments
+An invoice to a customer is a document of kind `receivable`; a bill from a vendor is `payable`. A draft posts nothing. Issuing it dates it, gives an invoice the next number (numbers have no gaps) and posts its entry: a receivable debits `AR-<currency>` and credits the revenue account of each line.
+```
+curl -X POST http://localhost:8000/api/v1/invoices \
+     -H 'Authorization: Token <token>' -H 'Content-Type: application/json' \
+     -d '{"kind": "receivable", "party": 1, "lines": [{"description": "Licences", "account": 8, "amount_minor": 30000}]}'
+curl -X POST -H 'Authorization: Token <token>' http://localhost:8000/api/v1/invoices/1/issue
+```
+A payment names the documents it pays. The applied amounts must add up to the payment, and none may exceed what its document still owes:
+```
+curl -X POST http://localhost:8000/api/v1/payments \
+     -H 'Authorization: Token <token>' -H 'Content-Type: application/json' \
+     -d '{"kind": "receivable", "party": 1, "bank_account": 1, "amount_minor": 10000, "applications": [{"invoice": 1, "amount_minor": 10000}]}'
+```
+`GET /api/v1/aging` lists what each party owes in five columns: `current` (not yet due), `days_1_30`, `days_31_60`, `days_61_90` and `days_over_90`. An issued document is never edited: it is paid, or voided, which reverses its entry. Voiding a payment reopens what it paid. Nobody posts to `AR-` or `AP-` accounts by hand, so their balance always equals what the open documents add up to; `python manage.py verify_ledger` checks it. The design is in [docs/adr/0007-receivables-payables-and-the-control-account.md](docs/adr/0007-receivables-payables-and-the-control-account.md).
 
 ### Periods and the close
 A period is a span of dates. While it is open, entries can be dated inside it. Once it is closed they cannot: the API answers 409 `period_closed`, and the database refuses the row whatever wrote it. Days that belong to no period are open.
@@ -263,7 +287,10 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 409 | `entry_already_reversed` | The entry has a reversal already. |
 | 403 | `self_approval`, `self_reversal`, `not_the_preparer` | The request is refused because of who is making it. |
 | 403 | `account_forbidden` | A line names a restricted account the user may not post to. |
-| 404 | `draft_not_found`, `match_not_found`, `bank_line_not_found` | The draft, match or bank line does not exist. |
+| 404 | `draft_not_found`, `match_not_found`, `bank_line_not_found`, `party_not_found`, `invoice_not_found`, `payment_not_found` | The thing named does not exist. |
+| 409 | `invoice_not_draft`, `invoice_not_open`, `invoice_has_payments` | The document is not in a state that allows the request. |
+| 409 | `payment_exceeds_invoice`, `payment_already_voided` | The payment cannot be applied or voided as asked. |
+| 422 | `invalid_invoice`, `invalid_payment` | The document or the payment contradicts itself: wrong kind of party or account, amounts that do not add up. |
 | 409 | `match_conflict` | A bank line or an entry is already in another match. |
 | 409 | `match_already_decided` | The match was already confirmed or rejected. |
 | 422 | `match_does_not_balance` | The bank lines and the entries of a match do not add up to the same amount. |
@@ -296,6 +323,7 @@ The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 ## Limitations
 - Periods exist, but there is no fiscal calendar, and a close only locks: it does not check that the period reconciles.
 - One set of books. No entities, no tenants, no consolidation; a transfer between currencies is refused.
+- Receivables and payables are the minimum: no tax, credit notes, money on account or reminders.
 - Approval is one step by one person: no chains, no amount thresholds. Account restrictions cover posting, not reading.
 - Without an `Idempotency-Key`, a request that is sent twice is executed twice.
 - Accounts are identified by their database primary key.
