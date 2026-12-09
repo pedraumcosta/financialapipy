@@ -21,7 +21,7 @@ Questions: `pcosta@gmail.com`.
 | The secret key was in the repository. Django 1.11 had been out of support since 2020. | Settings from the environment; the app refuses to start without a key. Python 3.12, Django 5.2 LTS, PostgreSQL 16. | `financial_services/settings.py` |
 | No CI, no container, tests on Django's runner. | 215 tests on pytest; CI runs lint, the formatter, a type check of the service layer, the deployment checklist with warnings as errors, a validation of the generated OpenAPI description, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
 
-What it still is not: a product. There are no accounting periods, no close, no multi-entity or multi-currency consolidation and no approval workflow. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
+What it still is not: a product. There is no multi-entity or multi-currency consolidation, no approval workflow, and no receivables or payables. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
 
 ## Run it
 
@@ -94,8 +94,9 @@ Any authenticated user may read. Writing needs a Django permission, granted to a
 |---|---|
 | `accounts.post_entries` | Open, rename and delete accounts; post entries and transfers; import bank feeds |
 | `accounts.reverse_entries` | Reverse a posted entry |
+| `accounts.close_periods` | Create, close and reopen accounting periods |
 
-A superuser has both. No credentials is 401; a user without the permission is 403.
+A superuser has all three. No credentials is 401; a user without the permission is 403.
 
 ### Endpoints
 A trailing slash is optional on every path.
@@ -115,6 +116,11 @@ A trailing slash is optional on every path.
 | GET | `/api/v1/entries/<id>` | | 200, the entry | 404 |
 | POST | `/api/v1/entries` | `memo`, `lines` (each `account` and `debit_minor` or `credit_minor`), optional `entry_date` | 201, the entry | 400, 404, 409, 422 |
 | POST | `/api/v1/entries/<id>/reversal` | optional `memo` | 201, the reversing entry | 404, 409 |
+| POST | `/api/v1/accounts/<id>/close`, `/reopen` | | 200, the account | 404, 409 |
+| GET | `/api/v1/periods`, `/api/v1/periods/<id>` | | 200 | 404 |
+| POST | `/api/v1/periods` | `name`, `start_date`, `end_date` | 201, the period | 400, 409, 422 |
+| POST | `/api/v1/periods/<id>/close` | optional `transfer_income` (default false) | 200, the period | 404, 409 |
+| POST | `/api/v1/periods/<id>/reopen` | | 200, the period | 404, 409 |
 | GET | `/api/v1/trial-balance` | optional query `as_of=YYYY-MM-DD` | 200, debits and credits per account | 400 |
 
 There is no `PUT`, `PATCH` or `DELETE` on an entry or a transfer. The journal is append-only, in the API and in the database; a mistake is corrected with a reversal.
@@ -156,6 +162,18 @@ curl -X POST http://localhost:8000/api/v1/entries \
 `posted_by` is the id of the user who posted an entry; it is `null` on entries made by a migration. 
 
 `POST /api/v1/entries/4/reversal` posts the same lines with the sides swapped. The new entry has `"reverses": 4`, and entry 4 then shows the new id in `reversed_by`. An entry is reversed at most once.
+
+### Periods and the close
+A period is a span of dates. While it is open, entries can be dated inside it. Once it is closed they cannot: the API answers 409 `period_closed`, and the database refuses the row whatever wrote it. Days that belong to no period are open.
+```
+curl -X POST http://localhost:8000/api/v1/periods \
+     -H 'Authorization: Token <token>' -H 'Content-Type: application/json' \
+     -d '{"name": "November 2026", "start_date": "2026-11-01", "end_date": "2026-11-30"}'
+curl -X POST http://localhost:8000/api/v1/periods/1/close -H 'Authorization: Token <token>'
+```
+A mistake in a closed period is corrected in an open one: a reversal is dated today, so the closed period stays as it was reported. With `{"transfer_income": true}` the close first posts the year-end entry, which brings revenue and expense accounts to zero and puts the result in `RETAINED-<currency>`. Reopening a period reverses that entry. The design is in [docs/adr/0004-periods-and-the-close.md](docs/adr/0004-periods-and-the-close.md).
+
+An account whose balance is zero can be closed with `POST /api/v1/accounts/<id>/close`. It keeps its history, stays in the trial balance and takes no new lines (409 `account_closed`).
 
 ### Searching the journal
 `GET /api/v1/entries` takes these filters. All are optional and combine with AND:
@@ -202,10 +220,14 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 400 | `invalid_idempotency_key` | The `Idempotency-Key` header is empty or longer than 255 characters. |
 | 401 | | No credentials, or a token that is not valid. |
 | 403 | | The user lacks the permission. |
-| 404 | `account_not_found`, `entry_not_found` | An account or entry in the URL or the body does not exist. |
+| 404 | `account_not_found`, `entry_not_found`, `period_not_found` | An account, entry or period in the URL or the body does not exist. |
 | 409 | `insufficient_funds` | The entry would take an account below zero. |
 | 409 | `account_not_empty`, `account_has_history` | The account cannot be deleted in its current state. |
 | 409 | `entry_already_reversed` | The entry has a reversal already. |
+| 409 | `period_closed` | The entry is dated inside a closed accounting period. |
+| 409 | `period_already_closed`, `period_not_closed`, `period_overlaps` | The period cannot be closed, reopened or created as asked. |
+| 409 | `account_closed` | A line names an account that has been closed. |
+| 422 | `invalid_period` | The period ends before it starts. |
 | 409 | `idempotency_key_in_use` | A request with this key is still being processed. |
 | 422 | `invalid_amount` | `amount_minor` is not a positive integer. |
 | 422 | `same_account` | `from_account` and `to_account` are the same account. |
@@ -228,7 +250,7 @@ The trial balance lists, for every account, the total of its debit lines and of 
 The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 
 ## Limitations
-- No accounting periods: an entry can be posted with any date, and nothing is ever closed.
+- Periods exist, but there is no fiscal calendar, and a close only locks: it does not check that the period reconciles.
 - One set of books. No entities, no tenants, no consolidation; a transfer between currencies is refused.
 - Permissions are global: a user who may post may post to every account. There is no approval step, and nothing stops the user who posted an entry from reversing it if they hold both permissions.
 - Without an `Idempotency-Key`, a request that is sent twice is executed twice.

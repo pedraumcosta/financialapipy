@@ -12,6 +12,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 8. [Milestone 4: the API](#8-milestone-4-the-api)
 9. [Milestone 5: delivery](#9-milestone-5-delivery)
 10. [Closing pass](#10-closing-pass)
+11. [Milestone 7: periods and the close](#11-milestone-7-periods-and-the-close)
 
 ## 1. Defects in the 2021 code
 
@@ -476,3 +477,40 @@ The product gaps, which are the real distance between this and an accounting sys
 - **Reconciliation as a workflow**: suggested matches for a person to confirm, many-to-one matches, and posting from an unmatched bank line.
 
 And on the engineering side: no deployment or infrastructure code, no metrics or tracing, no load test, a partial type check, dependencies pinned without hashes, and an application that connects as the owner of its tables.
+
+## 11. Milestone 7: periods and the close
+
+Branch `modernize/m7-periods`. The decisions are in [adr/0004-periods-and-the-close.md](adr/0004-periods-and-the-close.md). This is the first of eight milestones that work through what section 10 lists as missing.
+
+### What changed
+
+- **Accounting periods** (`accounting_period`): a name and a span of dates, open or closed. Two periods cannot share a day (an exclusion constraint on the date range).
+- **A closed period refuses entries.** A trigger on `journal_entry` holds the rule for every writer; the API answers 409 `period_closed`.
+- **A close and a posting cannot interleave.** Postings hold an advisory lock in shared mode; a change to a period takes it exclusively.
+- **The year-end entry**: `transfer_income` on a close posts revenue and expenses to zero as of the period's last day, with the result to `RETAINED-<currency>`. Reopening reverses it.
+- **Reopening** is explicit and recorded. Creating, closing and reopening periods need a third permission, `accounts.close_periods`.
+- **Closing an account**: `POST /api/v1/accounts/<id>/close` retires an account whose balance is zero. It keeps its history and takes no new lines, in the service and in the database. This closes "closing an account" in sections 5 and 6.
+- Endpoints: `/api/v1/periods`, `/periods/<id>/close`, `/periods/<id>/reopen`, `/accounts/<id>/close`, `/accounts/<id>/reopen`.
+
+### Measured
+
+On 2026-12-09, 3,000 sequential transfers, best of three, two runs each.
+
+| Code | Per transfer |
+|---|---|
+| Before this milestone | 2.70 and 2.74 ms |
+| First version: the service checks the period, then the trigger does | 3.30 and 3.27 ms |
+| As merged: the trigger is the only check | 2.91 and 2.69 ms |
+
+The first version cost 0.57 ms a transfer, 21%, for a rule that almost never fires. The two runs of the final version differ by more than its distance from the baseline, so its cost is within the noise of this measurement.
+
+A test holds a posting dated in November open, starts a close of November, and asserts that PostgreSQL reports one session waiting on an advisory lock and that the period is still open. When the posting commits, the close completes; the entry is inside the period, and the next posting is refused. That test was not checked by removing the lock.
+
+Tests: 231, up from 215.
+
+### Deliberately missing after milestone 7
+
+- **No fiscal calendar.** Periods are created one at a time. Nothing says which one ends a year or that they close in order.
+- **Dates outside every period are open.** A production system would refuse them.
+- **A close only locks.** It does not require the bank lines to be matched or anything to be reviewed.
+- **No soft close**: a state where only some users may still post.
