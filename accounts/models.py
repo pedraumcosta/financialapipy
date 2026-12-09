@@ -150,3 +150,54 @@ class Transfer(models.Model):
                 name='transfer_accounts_differ',
             ),
         ]
+
+
+class BankTransaction(models.Model):
+    """
+    One line of a bank feed for one bank account, as the bank reported it.
+    The pair (bank account, the bank's own id) is unique, so a feed that is
+    delivered twice is stored once.
+    """
+    bank_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='bank_transactions')
+    external_id = models.CharField(max_length=255)
+    posted_on = models.DateField()
+    # Signed: positive is money in, negative is money out.
+    amount_minor = models.BigIntegerField()
+    description = models.TextField(blank=True)
+    # The journal entry this bank line was matched to. One-to-one, so an
+    # entry explains at most one bank line.
+    matched_entry = models.OneToOneField(
+        JournalEntry, null=True, blank=True, on_delete=models.PROTECT, related_name='bank_transaction',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'bank_transaction'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['bank_account', 'external_id'],
+                name='bank_transaction_unique_per_account',
+            ),
+            models.CheckConstraint(
+                condition=~Q(amount_minor=0),
+                name='bank_transaction_amount_not_zero',
+            ),
+        ]
+
+
+class IdempotencyKey(models.Model):
+    """
+    The stored outcome of one request that carried an Idempotency-Key header.
+    It is written in the transaction that did the work, so the key exists if
+    and only if the work was committed.
+    """
+    key = models.CharField(max_length=255, unique=True)
+    # SHA-256 of the method, the path and the body: the same key with a
+    # different request is a client error, not a replay.
+    request_fingerprint = models.CharField(max_length=64)
+    response_status = models.PositiveSmallIntegerField()
+    response_body = models.JSONField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = 'idempotency_key'

@@ -55,3 +55,7 @@ class UnbalancedEntry(DomainError):
 
 class EntryAlreadyReversed(DomainError):
     code = 'entry_already_reversed'
+
+
+class NotABankAccount(DomainError):
+    code = 'not_a_bank_account'

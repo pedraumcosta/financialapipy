@@ -1,11 +1,13 @@
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
-from accounts import ledger
+from accounts import bank, ledger
+from accounts.idempotency import idempotent
 from accounts.models import Account
 from accounts.serializers import (
     AccountSerializer,
     AccountUpdateSerializer,
+    BankImportSerializer,
     TransferRequestSerializer,
     TransferSerializer,
     TrialBalanceQuerySerializer,
@@ -22,6 +24,7 @@ from accounts.usecases import (
     InsufficientFunds,
     InvalidAmount,
     InvalidEntry,
+    NotABankAccount,
     NotAnAssetAccount,
     SameAccount,
     UnbalancedEntry,
@@ -45,6 +48,7 @@ ERROR_STATUS = {
     SameAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
     CurrencyMismatch: status.HTTP_422_UNPROCESSABLE_ENTITY,
     NotAnAssetAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    NotABankAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
     InvalidEntry: status.HTTP_422_UNPROCESSABLE_ENTITY,
     UnbalancedEntry: status.HTTP_422_UNPROCESSABLE_ENTITY,
 }
@@ -84,6 +88,7 @@ def get_delete_update_account(request, pk):
 
 
 @api_view(['GET', 'POST'])
+@idempotent
 def get_post_accounts(request):
     # get all accounts
     if request.method == 'GET':
@@ -103,6 +108,7 @@ def get_post_accounts(request):
 
 
 @api_view(['POST'])
+@idempotent
 def post_transfer(request):
     serializer = TransferRequestSerializer(data=request.data)
     if not serializer.is_valid():
@@ -122,3 +128,22 @@ def get_trial_balance(request):
         return Response(query.errors, status=status.HTTP_400_BAD_REQUEST)
     report = ledger.trial_balance(as_of=query.validated_data.get('as_of'))
     return Response(TrialBalanceSerializer(report).data)
+
+
+@api_view(['POST'])
+def post_bank_transactions(request, pk):
+    # No Idempotency-Key here: the import is idempotent by its data. The
+    # bank's own id for each line is the key.
+    serializer = BankImportSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    lines = serializer.validated_data['transactions']
+    try:
+        imported = bank.import_bank_transactions(pk, lines)
+    except DomainError as error:
+        return error_response(error)
+    return Response({
+        'received': len(lines),
+        'imported': len(imported),
+        'duplicates': len(lines) - len(imported),
+    })

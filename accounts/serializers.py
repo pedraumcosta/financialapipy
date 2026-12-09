@@ -1,4 +1,4 @@
-from accounts.models import Account, Transfer
+from accounts.models import Account, BankTransaction, Transfer
 from rest_framework import serializers
 
 
@@ -58,3 +58,18 @@ class TrialBalanceSerializer(serializers.Serializer):
     balanced = serializers.BooleanField()
     totals = TrialBalanceTotalSerializer(many=True)
     accounts = TrialBalanceAccountSerializer(many=True)
+
+
+class BankLineSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BankTransaction
+        fields = ('external_id', 'posted_on', 'amount_minor', 'description')
+
+    def validate_amount_minor(self, value):
+        if value == 0:
+            raise serializers.ValidationError('A bank line cannot be for zero.')
+        return value
+
+
+class BankImportSerializer(serializers.Serializer):
+    transactions = BankLineSerializer(many=True, allow_empty=False, max_length=5000)

@@ -13,6 +13,7 @@ from accounts.errors import (  # noqa: F401  (the errors are part of this module
     InsufficientFunds,
     InvalidAmount,
     InvalidEntry,
+    NotABankAccount,
     NotAnAssetAccount,
     SameAccount,
     UnbalancedEntry,

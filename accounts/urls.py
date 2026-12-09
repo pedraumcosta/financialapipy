@@ -14,6 +14,11 @@ urlpatterns = [
         name='get_post_accounts'
     ),
     path(
+        'api/v1/accounts/<int:pk>/bank-transactions',
+        views.post_bank_transactions,
+        name='post_bank_transactions'
+    ),
+    path(
         'api/v1/transfers',
         views.post_transfer,
         name='post_transfer'

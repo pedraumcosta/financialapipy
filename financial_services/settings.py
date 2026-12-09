@@ -117,6 +117,20 @@ DATABASES = {
 }
 
 
+# Celery
+# With no broker configured, a task runs in the calling process when it is
+# sent: enough for development and for the tests, and no worker is needed.
+# Set CELERY_BROKER_URL (docker-compose.yml starts a Redis) to use a worker.
+
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', '')
+CELERY_TASK_ALWAYS_EAGER = not CELERY_BROKER_URL
+CELERY_TASK_EAGER_PROPAGATES = True
+# Acknowledge after the task ran, so a worker that dies mid-task leaves it
+# for another. Tasks must therefore be safe to run twice.
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_IGNORE_RESULT = True
+
+
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
 
