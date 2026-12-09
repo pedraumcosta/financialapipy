@@ -5,9 +5,11 @@ from accounts.models import (
     AccountingPeriod,
     BankMatch,
     BankTransaction,
+    Currency,
     DraftEntry,
     DraftLine,
     Entity,
+    ExchangeRate,
     Invoice,
     InvoiceLine,
     JournalEntry,
@@ -16,6 +18,7 @@ from accounts.models import (
     Payment,
     PaymentApplication,
     Transfer,
+    validate_currency_code,
 )
 
 
@@ -81,10 +84,23 @@ class TrialBalanceAccountSerializer(serializers.ModelSerializer):
     entity = serializers.IntegerField(source='entity_id')
     debit_minor = serializers.IntegerField()
     credit_minor = serializers.IntegerField()
+    debit_base = serializers.IntegerField()
+    credit_base = serializers.IntegerField()
 
     class Meta:
         model = Account
-        fields = ('id', 'entity', 'code', 'name', 'type', 'currency', 'debit_minor', 'credit_minor')
+        fields = (
+            'id',
+            'entity',
+            'code',
+            'name',
+            'type',
+            'currency',
+            'debit_minor',
+            'credit_minor',
+            'debit_base',
+            'credit_base',
+        )
 
 
 class TrialBalanceTotalSerializer(serializers.Serializer):
@@ -94,10 +110,18 @@ class TrialBalanceTotalSerializer(serializers.Serializer):
     credit_minor = serializers.IntegerField()
 
 
+class TrialBalanceBaseTotalSerializer(serializers.Serializer):
+    entity = serializers.IntegerField()
+    currency = serializers.CharField()
+    debit_base = serializers.IntegerField()
+    credit_base = serializers.IntegerField()
+
+
 class TrialBalanceSerializer(serializers.Serializer):
     as_of = serializers.DateField(allow_null=True)
     balanced = serializers.BooleanField()
     totals = TrialBalanceTotalSerializer(many=True)
+    base_totals = TrialBalanceBaseTotalSerializer(many=True)
     accounts = TrialBalanceAccountSerializer(many=True)
 
 
@@ -151,7 +175,14 @@ class BankTransactionQuerySerializer(serializers.Serializer):
 class JournalLineSerializer(serializers.ModelSerializer):
     class Meta:
         model = JournalLine
-        fields = ('id', 'account', 'debit_minor', 'credit_minor', 'currency')
+        fields = ('id', 'account', 'debit_minor', 'credit_minor', 'currency', 'debit_base', 'credit_base')
+
+    def to_representation(self, line):
+        data = super().to_representation(line)
+        # Stored as NULL when they equal the amounts in the account's currency.
+        if data['debit_base'] is None:
+            data['debit_base'], data['credit_base'] = data['debit_minor'], data['credit_minor']
+        return data
 
 
 class JournalEntrySerializer(serializers.ModelSerializer):
@@ -473,3 +504,80 @@ class EntitySerializer(serializers.ModelSerializer):
     class Meta:
         model = Entity
         fields = ('id', 'code', 'name', 'base_currency', 'parent', 'created_at')
+
+
+class CurrencySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Currency
+        fields = ('code', 'name', 'exponent')
+        # Posting a code that exists replaces it; the view does that.
+        extra_kwargs = {'code': {'validators': [validate_currency_code]}}
+
+
+class ExchangeRateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ExchangeRate
+        fields = ('id', 'from_currency', 'to_currency', 'as_of', 'rate')
+        # The same pair and date replaces the rate; the view does that.
+        validators = []
+
+    def validate(self, data):
+        if data['from_currency'] == data['to_currency']:
+            raise serializers.ValidationError({'to_currency': 'A rate is between two different currencies.'})
+        if data['rate'] <= 0:
+            raise serializers.ValidationError({'rate': 'A rate is above zero.'})
+        return data
+
+
+class ExchangeRateQuerySerializer(serializers.Serializer):
+    from_currency = serializers.RegexField(r'^[A-Z]{3}\Z', required=False)
+    to_currency = serializers.RegexField(r'^[A-Z]{3}\Z', required=False)
+
+
+class ExchangeRequestSerializer(serializers.Serializer):
+    from_account = serializers.IntegerField()
+    to_account = serializers.IntegerField()
+    from_amount_minor = serializers.IntegerField()
+    to_amount_minor = serializers.IntegerField()
+
+
+class AsOfSerializer(serializers.Serializer):
+    as_of = serializers.DateField(required=False)
+
+
+class RevaluationSerializer(serializers.Serializer):
+    as_of = serializers.DateField()
+    entry = serializers.IntegerField(allow_null=True, help_text='The entry posted, or null when nothing had moved.')
+
+
+class ConsolidationQuerySerializer(serializers.Serializer):
+    as_of = serializers.DateField(required=False)
+    currency = serializers.RegexField(r'^[A-Z]{3}\Z', required=False)
+
+
+class ConsolidatedAccountSerializer(serializers.Serializer):
+    entity = serializers.IntegerField()
+    account = serializers.IntegerField()
+    code = serializers.CharField(allow_null=True)
+    name = serializers.CharField()
+    type = serializers.CharField()
+    debit = serializers.IntegerField()
+    credit = serializers.IntegerField()
+
+
+class DebitCreditSerializer(serializers.Serializer):
+    debit = serializers.IntegerField()
+    credit = serializers.IntegerField()
+
+
+class ConsolidationSerializer(serializers.Serializer):
+    entity = serializers.IntegerField()
+    entities = serializers.ListField(child=serializers.IntegerField())
+    as_of = serializers.DateField()
+    currency = serializers.CharField()
+    accounts = ConsolidatedAccountSerializer(many=True)
+    eliminated = ConsolidatedAccountSerializer(many=True)
+    elimination_difference = serializers.IntegerField()
+    translation_adjustment = DebitCreditSerializer()
+    totals = DebitCreditSerializer()
+    by_type = serializers.DictField(child=serializers.IntegerField())

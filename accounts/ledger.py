@@ -15,6 +15,7 @@ from django.db.models import Q, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from accounts import rates
 from accounts.access import refuse_forbidden_accounts
 from accounts.errors import (
     AccountClosed,
@@ -29,7 +30,10 @@ from accounts.errors import (
 )
 from accounts.models import Account, JournalEntry, JournalLine
 
-Line = namedtuple('Line', 'account_id debit_minor credit_minor')
+# A line of an entry to post. debit_base and credit_base are the amounts in
+# the base currency of the account's entity; left as None, the ledger works
+# them out (see with_base_amounts).
+Line = namedtuple('Line', 'account_id debit_minor credit_minor debit_base credit_base', defaults=(None, None))
 
 # The largest value a PostgreSQL bigint holds: about 92 quadrillion in major
 # units of a two-decimal currency. Refused here, by name, before the database
@@ -57,7 +61,18 @@ def checked(lines):
     for line in lines:
         if not (is_amount(line.debit_minor) and is_amount(line.credit_minor)):
             raise InvalidEntry(f'debit_minor and credit_minor must be integers between 0 and {MAX_MINOR}.')
-        if (line.debit_minor > 0) == (line.credit_minor > 0):
+        if line.debit_base is None and line.credit_base is None:
+            if (line.debit_minor > 0) == (line.credit_minor > 0):
+                raise InvalidEntry('Each line is a debit or a credit: exactly one side above zero.')
+            continue
+        # With base amounts given, one side is zero in both currencies. The
+        # other may be zero in the account's currency: a revaluation changes
+        # what a balance is worth, not the balance.
+        if not (is_amount(line.debit_base) and is_amount(line.credit_base)):
+            raise InvalidEntry(f'debit_base and credit_base must both be integers between 0 and {MAX_MINOR}.')
+        debit_side = line.debit_minor > 0 or line.debit_base > 0
+        credit_side = line.credit_minor > 0 or line.credit_base > 0
+        if debit_side == credit_side:
             raise InvalidEntry('Each line is a debit or a credit: exactly one side above zero.')
     return lines
 
@@ -74,7 +89,14 @@ def lock_accounts(account_ids):
         # An id no bigint column can hold is an account that does not exist.
         if not (isinstance(account_id, int) and 0 < account_id <= MAX_MINOR):
             raise AccountNotFound(account_id)
-    locked = Account.objects.select_for_update().filter(pk__in=account_ids).order_by('pk')
+    # of=('self',): the accounts are locked; the entities joined in to know
+    # each one's base currency are not.
+    locked = (
+        Account.objects.select_for_update(of=('self',))
+        .select_related('entity')
+        .filter(pk__in=account_ids)
+        .order_by('pk')
+    )
     accounts = {account.pk: account for account in locked}
     for account_id in account_ids:
         if account_id not in accounts:
@@ -119,23 +141,18 @@ def post_to_locked_accounts(
     (with lock_accounts, in this transaction) to check a rule of its own.
     """
     lines = checked(lines)
-    # An entry balances within each entity it touches, in each currency.
-    debits: defaultdict[tuple[int, str], int] = defaultdict(int)
-    credits: defaultdict[tuple[int, str], int] = defaultdict(int)
-    changes: defaultdict[int, int] = defaultdict(int)
     entry_date = entry_date or timezone.localdate()
     if enforce_access:
         refuse_forbidden_accounts(posted_by, [accounts[line.account_id] for line in lines])
     for line in lines:
+        if accounts[line.account_id].closed_at:
+            raise AccountClosed(f'Account {line.account_id} is closed.')
+    lines = with_base_amounts(lines, accounts, entry_date)
+    changes: defaultdict[int, int] = defaultdict(int)
+    for line in lines:
         account = accounts[line.account_id]
-        if account.closed_at:
-            raise AccountClosed(f'Account {account.pk} is closed.')
-        debits[account.entity_id, account.currency] += line.debit_minor
-        credits[account.entity_id, account.currency] += line.credit_minor
         net_debit = line.debit_minor - line.credit_minor
         changes[account.pk] += net_debit if account.is_debit_normal else -net_debit
-    if debits != credits:
-        raise UnbalancedEntry('Debits and credits must be equal in each currency, within each entity.')
 
     # Every balance is checked before anything is written.
     for account_id, change in changes.items():
@@ -172,33 +189,92 @@ def post_to_locked_accounts(
             debit_minor=line.debit_minor,
             credit_minor=line.credit_minor,
             currency=accounts[line.account_id].currency,
+            **stored_base(line),
         )
         for line in lines
     )
     return entry
 
 
-def check_draft(lines):
+def stored_base(line):
+    """The base columns of a line: NULL when the base amounts are the amounts themselves."""
+    if (line.debit_base, line.credit_base) == (line.debit_minor, line.credit_minor):
+        return {'debit_base': None, 'credit_base': None}
+    return {'debit_base': line.debit_base, 'credit_base': line.credit_base}
+
+
+def with_base_amounts(lines, accounts, entry_date):
+    """
+    Give every line its amount in the base currency of its account's entity,
+    and check that each entity's lines balance there.
+
+    - A line on an account kept in the base currency: the amount itself.
+    - A line that came with base amounts: those.
+    - Any other line: its amount converted at the rate of the entry's date.
+
+    Converting line by line rounds line by line, so an entry that balances
+    in a foreign currency can be a minor unit out in the base currency. When
+    every line of an entity in a currency was converted here and they
+    balance in that currency, the difference goes on the largest of them.
+    """
+    resolved = []
+    converted: defaultdict[tuple[int, str], list[int]] = defaultdict(list)
+    given: set[tuple[int, str]] = set()
+    for index, line in enumerate(lines):
+        account = accounts[line.account_id]
+        key = (account.entity_id, account.currency)
+        if line.debit_base is not None:
+            given.add(key)
+        elif account.currency == account.entity.base_currency:
+            line = line._replace(debit_base=line.debit_minor, credit_base=line.credit_minor)
+        else:
+            base = account.entity.base_currency
+            line = line._replace(
+                debit_base=rates.convert(line.debit_minor, account.currency, base, entry_date),
+                credit_base=rates.convert(line.credit_minor, account.currency, base, entry_date),
+            )
+            converted[key].append(index)
+        resolved.append(line)
+
+    for key, indexes in converted.items():
+        if key in given:
+            continue
+        group = [resolved[index] for index in indexes]
+        if sum(line.debit_minor for line in group) != sum(line.credit_minor for line in group):
+            continue
+        excess = sum(line.debit_base for line in group) - sum(line.credit_base for line in group)
+        if excess:
+            side = 'debit_base' if excess > 0 else 'credit_base'
+            index = max(indexes, key=lambda i: getattr(resolved[i], side))
+            resolved[index] = resolved[index]._replace(**{side: getattr(resolved[index], side) - abs(excess)})
+
+    debits: defaultdict[int, int] = defaultdict(int)
+    credits: defaultdict[int, int] = defaultdict(int)
+    for line in resolved:
+        entity_id = accounts[line.account_id].entity_id
+        debits[entity_id] += line.debit_base
+        credits[entity_id] += line.credit_base
+    if debits != credits:
+        raise UnbalancedEntry("Debits and credits must be equal within each entity, in the entity's base currency.")
+    return resolved
+
+
+def check_draft(lines, entry_date=None):
     """
     What can be said about an entry before it is posted: the lines are well
-    formed, the accounts exist and are open, and it balances. Whether the
-    money is there is only known at the moment of posting.
+    formed, the accounts exist and are open, and it balances at the rates
+    known now. Whether the money is there is only known at the moment of posting.
     """
     lines = checked(lines)
-    accounts = Account.objects.in_bulk({line.account_id for line in lines if is_amount(line.account_id)})
-    # An entry balances within each entity it touches, in each currency.
-    debits: defaultdict[tuple[int, str], int] = defaultdict(int)
-    credits: defaultdict[tuple[int, str], int] = defaultdict(int)
+    wanted = {line.account_id for line in lines if is_amount(line.account_id)}
+    accounts = Account.objects.select_related('entity').in_bulk(wanted)
     for line in lines:
         account = accounts.get(line.account_id)
         if account is None:
             raise AccountNotFound(line.account_id)
         if account.closed_at:
             raise AccountClosed(f'Account {account.pk} is closed.')
-        debits[account.entity_id, account.currency] += line.debit_minor
-        credits[account.entity_id, account.currency] += line.credit_minor
-    if debits != credits:
-        raise UnbalancedEntry('Debits and credits must be equal in each currency, within each entity.')
+    with_base_amounts(lines, accounts, entry_date or timezone.localdate())
     return lines, accounts
 
 
@@ -216,7 +292,13 @@ def reverse_entry(entry_id, memo=None, posted_by=None, entry_date=None, enforce_
             raise EntryNotFound(entry_id)
         if JournalEntry.objects.filter(reverses=entry).exists():
             raise EntryAlreadyReversed(f'Journal entry {entry_id} has already been reversed.')
-        lines = [Line(line.account_id, line.credit_minor, line.debit_minor) for line in entry.lines.order_by('pk')]
+        # The same lines with the sides swapped, at the base amounts of the
+        # original: a reversal undoes what was posted, not what it would be
+        # worth at today's rate.
+        lines = [
+            Line(line.account_id, line.credit_minor, line.debit_minor, line.credit_base, line.debit_base)
+            for line in entry.lines.order_by('pk')
+        ]
         return post_entry(
             lines,
             memo or f'Reversal of entry {entry.pk}: {entry.memo}',
@@ -228,10 +310,13 @@ def reverse_entry(entry_id, memo=None, posted_by=None, entry_date=None, enforce_
 
 
 def with_line_totals(accounts, as_of=None):
+    """Annotate accounts with their total debits and credits, in their own currency and in the base currency."""
     on_or_before = Q(lines__entry__entry_date__lte=as_of) if as_of else None
     return accounts.annotate(
         debit_minor=Coalesce(Sum('lines__debit_minor', filter=on_or_before), 0),
         credit_minor=Coalesce(Sum('lines__credit_minor', filter=on_or_before), 0),
+        debit_base=Coalesce(Sum(Coalesce('lines__debit_base', 'lines__debit_minor'), filter=on_or_before), 0),
+        credit_base=Coalesce(Sum(Coalesce('lines__credit_base', 'lines__credit_minor'), filter=on_or_before), 0),
     )
 
 
@@ -239,24 +324,33 @@ def trial_balance(as_of=None, entity_id=None):
     """
     Total debits and credits per account, from the lines, in one query.
     `as_of` keeps entries dated on or before that day; `entity_id` keeps one
-    entity's accounts. Totals are per entity and currency, which is the
-    level at which the books balance.
+    entity's accounts.
+
+    `totals` are in each account's own currency, per entity and currency.
+    `base_totals` are in each entity's base currency, which is where its
+    books balance: `balanced` is about those.
     """
-    chosen = Account.objects.order_by('entity_id', 'code', 'pk')
+    chosen = Account.objects.select_related('entity').order_by('entity_id', 'code', 'pk')
     if entity_id is not None:
         chosen = chosen.filter(entity_id=entity_id)
     accounts = list(with_line_totals(chosen, as_of))
     totals: defaultdict[tuple[int, str], dict[str, int]] = defaultdict(lambda: {'debit_minor': 0, 'credit_minor': 0})
+    base: defaultdict[tuple[int, str], dict[str, int]] = defaultdict(lambda: {'debit_base': 0, 'credit_base': 0})
     for account in accounts:
         totals[account.entity_id, account.currency]['debit_minor'] += account.debit_minor
         totals[account.entity_id, account.currency]['credit_minor'] += account.credit_minor
+        base[account.entity_id, account.entity.base_currency]['debit_base'] += account.debit_base
+        base[account.entity_id, account.entity.base_currency]['credit_base'] += account.credit_base
     return {
         'as_of': as_of,
         'accounts': accounts,
         'totals': [
             {'entity': entity, 'currency': currency, **total} for (entity, currency), total in sorted(totals.items())
         ],
-        'balanced': all(total['debit_minor'] == total['credit_minor'] for total in totals.values()),
+        'base_totals': [
+            {'entity': entity, 'currency': currency, **total} for (entity, currency), total in sorted(base.items())
+        ],
+        'balanced': all(total['debit_base'] == total['credit_base'] for total in base.values()),
     }
 
 
