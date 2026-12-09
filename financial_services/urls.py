@@ -7,7 +7,10 @@ The `urlpatterns` list routes URLs to views. For more information please see:
 from django.contrib import admin
 from django.urls import include, path
 
+from financial_services.health import healthz
+
 urlpatterns = [
+    path('healthz', healthz),
     path('', include('accounts.urls')),
     path(
         'api-auth/',

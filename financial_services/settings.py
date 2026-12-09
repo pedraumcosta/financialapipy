@@ -20,8 +20,11 @@ from django.core.exceptions import ImproperlyConfigured
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def env_bool(name):
-    return os.environ.get(name, '').strip().lower() in {'1', 'true', 'yes', 'on'}
+def env_bool(name, default=False):
+    value = os.environ.get(name, '').strip().lower()
+    if not value:
+        return default
+    return value in {'1', 'true', 'yes', 'on'}
 
 
 def env_list(name):
@@ -81,6 +84,9 @@ REST_FRAMEWORK = {
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # Serves the admin's and the browsable API's static files from the
+    # application process, so the container needs no web server beside it.
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -123,6 +129,15 @@ DATABASES = {
         'PASSWORD': os.environ.get('DB_PASSWORD', ''),
         'HOST': os.environ.get('DB_HOST', '127.0.0.1'),
         'PORT': os.environ.get('DB_PORT', '5432'),
+        'OPTIONS': {
+            # How long a statement waits for a lock before PostgreSQL cancels
+            # it. Without it a request waits for as long as another session
+            # holds its row, and a migration that needs a table lock queues
+            # behind one long transaction while every later query queues
+            # behind the migration. With it, the request gets a 503 it can
+            # retry and the migration fails fast and is run again.
+            'options': f"-c lock_timeout={int(os.environ.get('DB_LOCK_TIMEOUT_MS', '5000'))}",
+        },
     }
 }
 
@@ -176,6 +191,53 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
 STATIC_URL = '/static/'
+STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {
+        # Hashed file names and compressed copies, built by collectstatic.
+        # In development the files are served as they are.
+        'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage' if DEBUG
+        else 'whitenoise.storage.CompressedManifestStaticFilesStorage',
+    },
+}
+
+
+# HTTPS
+# https://docs.djangoproject.com/en/5.2/topics/security/#ssl-https
+# On whenever DEBUG is off. The application is expected to run behind a
+# proxy or load balancer that terminates TLS.
+
+if not DEBUG:
+    SECURE_SSL_REDIRECT = env_bool('SECURE_SSL_REDIRECT', default=True)
+    # A load balancer checks health over plain HTTP, from inside the network.
+    SECURE_REDIRECT_EXEMPT = [r'^healthz$']
+    SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', str(365 * 24 * 60 * 60)))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    # Only when the proxy in front sets this header itself on every request
+    # and strips it from what clients send; otherwise a client could claim
+    # that a plain request was secure.
+    if env_bool('TRUST_PROXY_HEADERS'):
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+
+# Logging: one line per record on the standard streams, where a container
+# runtime collects them.
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'line': {'format': '{asctime} {levelname} {name} {message}', 'style': '{'},
+    },
+    'handlers': {
+        'console': {'class': 'logging.StreamHandler', 'formatter': 'line'},
+    },
+    'root': {'handlers': ['console'], 'level': os.environ.get('LOG_LEVEL', 'INFO')},
+}
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field

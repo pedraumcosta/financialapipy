@@ -4,6 +4,8 @@ import pytest
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
+
+from accounts.api_errors import ERROR_STATUS
 from accounts.models import Account, JournalEntry, Transfer
 from accounts.serializers import (
     AccountSerializer,
@@ -11,7 +13,6 @@ from accounts.serializers import (
     TransferSerializer,
 )
 from accounts.usecases import DomainError, open_account, transfer
-from accounts.api_errors import ERROR_STATUS
 
 pytestmark = pytest.mark.django_db
 

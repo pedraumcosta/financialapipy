@@ -9,11 +9,9 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from accounts.tests.conftest import client_for, make_user
-
 from accounts import views
 from accounts.models import Account, IdempotencyKey, JournalEntry, Transfer
-from accounts.usecases import open_account
+from accounts.tests.conftest import client_for, make_user
 
 pytestmark = pytest.mark.django_db
 

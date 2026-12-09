@@ -59,3 +59,12 @@ class EntryAlreadyReversed(DomainError):
 
 class NotABankAccount(DomainError):
     code = 'not_a_bank_account'
+
+
+class BalanceLimitExceeded(DomainError):
+    code = 'balance_limit_exceeded'
+
+
+class Busy(DomainError):
+    """Another request holds a lock this one needs, and has held it for longer than the lock timeout."""
+    code = 'busy'

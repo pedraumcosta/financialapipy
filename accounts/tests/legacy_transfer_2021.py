@@ -19,8 +19,9 @@ of through AccountSerializer, which ended in the same whole-row save().
 `pause` is new. A test passes a callable that holds the transfer between
 its read and its write, so the interleaving is forced and not left to luck.
 """
-from accounts.models import Account
 from django.db import transaction
+
+from accounts.models import Account
 
 
 class LegacyInsufficientFunds(Exception):

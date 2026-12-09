@@ -1,4 +1,5 @@
 import pytest
+
 from accounts.models import Account, Transfer
 from accounts.usecases import (
     AccountNotFound,

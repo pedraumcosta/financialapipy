@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+.env
+.idea
+.pytest_cache
+.mypy_cache
+.ruff_cache
+**/__pycache__
+docs
+images
+staticfiles
+accounts/tests
+financial_services/tests

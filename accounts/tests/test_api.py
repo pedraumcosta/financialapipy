@@ -224,7 +224,7 @@ def test_post_an_entry_that_a_rule_refuses(api_client, casper, basil, lines, sta
     accounts = [basil.pk, casper.pk]
     payload = {'memo': 'Refused', 'lines': [
         {'account': account, 'debit_minor': debit_minor, 'credit_minor': credit_minor}
-        for account, (debit_minor, credit_minor) in zip(accounts, lines)
+        for account, (debit_minor, credit_minor) in zip(accounts, lines, strict=False)
     ]}
 
     response = api_client.post(reverse('entry-list'), payload)
@@ -407,3 +407,93 @@ def test_bank_lines_can_be_listed_and_filtered_by_match(api_client, casper, basi
     assert api_client.get(url).data['results'][1]['matched_entry'] == entry.pk
     missing = api_client.get(reverse('account-bank-transactions', kwargs={'pk': 2 ** 40}))
     assert missing.status_code == 404
+
+
+# Limits
+
+MAX_MINOR = 2 ** 63 - 1
+
+
+def test_health_needs_no_credentials(anonymous_client):
+    response = anonymous_client.get('/healthz')
+
+    assert (response.status_code, response.json()) == (200, {'status': 'ok'})
+
+
+@pytest.mark.parametrize('amount_minor', [MAX_MINOR + 1, 10 ** 30])
+def test_an_amount_no_bigint_can_hold_is_refused_by_name(api_client, casper, basil, amount_minor):
+    response = api_client.post(reverse('transfer-list'), transfer_payload(casper, basil, amount_minor))
+    assert (response.status_code, response.data['code']) == (422, 'invalid_amount')
+
+    lines = [{'account': basil.pk, 'debit_minor': amount_minor}, {'account': casper.pk, 'credit_minor': amount_minor}]
+    response = api_client.post(reverse('entry-list'), {'memo': 'Too large', 'lines': lines})
+    assert (response.status_code, response.data['code']) == (422, 'invalid_entry')
+
+    response = api_client.post(reverse('account-list'), {'name': 'Rich', 'balance_minor': amount_minor})
+    assert response.status_code == 400
+
+
+def test_a_balance_no_bigint_can_hold_is_refused_by_name(api_client):
+    first = api_client.post(reverse('account-list'), {'name': 'Rich', 'balance_minor': MAX_MINOR})
+    assert first.status_code == 201
+
+    # Each fits; the equity account on the other side would hold both.
+    second = api_client.post(reverse('account-list'), {'name': 'Richer', 'balance_minor': 1})
+
+    assert (second.status_code, second.data['code']) == (409, 'balance_limit_exceeded')
+    assert not Account.objects.filter(name='Richer').exists()
+    assert ledger.accounts_out_of_balance() == []
+
+
+@pytest.mark.parametrize('account_id', [MAX_MINOR + 1, 10 ** 30, 0, -1])
+def test_an_account_id_no_bigint_can_hold_is_not_found(api_client, casper, account_id):
+    payload = {'from_account': casper.pk, 'to_account': account_id, 'amount_minor': 1}
+
+    response = api_client.post(reverse('transfer-list'), payload)
+
+    assert (response.status_code, response.data['code']) == (404, 'account_not_found')
+    assert api_client.get(f'/api/v1/accounts/{10 ** 30}').status_code == 404
+    assert api_client.get(f'/api/v1/entries/{10 ** 30}').status_code == 404
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_request_that_waits_too_long_for_a_lock_is_503_and_changes_nothing(bookkeeper, casper, basil):
+    import threading
+
+    from django.db import transaction
+
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_casper():
+        try:
+            with transaction.atomic():
+                Account.objects.select_for_update().get(pk=casper.pk)
+                locked.set()
+                release.wait(10)
+        finally:
+            connection.close()
+
+    holder = threading.Thread(target=hold_casper, daemon=True)
+    holder.start()
+    assert locked.wait(10)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '100ms'")
+        response = client_for(bookkeeper).post(
+            reverse('transfer-list'), transfer_payload(casper, basil), headers={'Idempotency-Key': 'slow-1'},
+        )
+    finally:
+        release.set()
+        holder.join(10)
+        with connection.cursor() as cursor:
+            cursor.execute('RESET lock_timeout')
+
+    assert (response.status_code, response.data['code']) == (503, 'busy')
+    assert response.headers['Retry-After'] == '1'
+    assert Account.objects.get(pk=casper.pk).balance_minor == 100000
+    # No key was stored, so the retry runs.
+    retry = client_for(bookkeeper).post(
+        reverse('transfer-list'), transfer_payload(casper, basil), headers={'Idempotency-Key': 'slow-1'},
+    )
+    assert retry.status_code == 201

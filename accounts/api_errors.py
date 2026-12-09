@@ -6,6 +6,7 @@ a request that was understood and then refused by a business rule: 409 when
 the refusal comes from the current state of an account or an entry, 422
 when the request is wrong whatever that state is.
 """
+from django.db import OperationalError
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
@@ -19,6 +20,8 @@ ERROR_STATUS = {
     errors.AccountNotEmpty: status.HTTP_409_CONFLICT,
     errors.AccountHasHistory: status.HTTP_409_CONFLICT,
     errors.EntryAlreadyReversed: status.HTTP_409_CONFLICT,
+    errors.BalanceLimitExceeded: status.HTTP_409_CONFLICT,
+    errors.Busy: status.HTTP_503_SERVICE_UNAVAILABLE,
     errors.InvalidAmount: status.HTTP_422_UNPROCESSABLE_ENTITY,
     errors.SameAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
     errors.CurrencyMismatch: status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -29,13 +32,30 @@ ERROR_STATUS = {
 }
 
 
+RETRY_AFTER_SECONDS = 1
+
+
 def error_response(error):
     body = {'code': error.code, 'detail': str(error)}
-    return Response(body, status=ERROR_STATUS[type(error)])
+    response = Response(body, status=ERROR_STATUS[type(error)])
+    if isinstance(error, errors.Busy):
+        response['Retry-After'] = str(RETRY_AFTER_SECONDS)
+    return response
+
+
+def is_lock_timeout(exception):
+    # PostgreSQL 55P03, lock_not_available: the statement waited for a lock
+    # for longer than lock_timeout and was cancelled.
+    cause = exception.__cause__
+    return isinstance(exception, OperationalError) and getattr(cause, 'sqlstate', None) == '55P03'
 
 
 def exception_handler(exception, context):
     """DRF's handler, plus the business rules: a view can let a DomainError escape."""
     if isinstance(exception, errors.DomainError):
         return error_response(exception)
+    if is_lock_timeout(exception):
+        # Nothing was written: the transaction the statement was in is gone.
+        # The client may send the same request again.
+        return error_response(errors.Busy('Another request is using the same account. Try again.'))
     return drf_exception_handler(exception, context)

@@ -16,6 +16,7 @@ from django.utils import timezone
 
 from accounts.errors import (
     AccountNotFound,
+    BalanceLimitExceeded,
     EntryAlreadyReversed,
     EntryNotFound,
     InsufficientFunds,
@@ -25,6 +26,11 @@ from accounts.errors import (
 from accounts.models import Account, JournalEntry, JournalLine
 
 Line = namedtuple('Line', 'account_id debit_minor credit_minor')
+
+# The largest value a PostgreSQL bigint holds: about 92 quadrillion in major
+# units of a two-decimal currency. Refused here, by name, before the database
+# refuses it with an error that would reach the client as a 500.
+MAX_MINOR = 2 ** 63 - 1
 
 
 def debit(account_id, amount_minor):
@@ -37,7 +43,7 @@ def credit(account_id, amount_minor):
 
 def is_amount(value):
     # bool is a subclass of int; True is not an amount.
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_MINOR
 
 
 def checked(lines):
@@ -46,7 +52,9 @@ def checked(lines):
         raise InvalidEntry('An entry needs at least two lines.')
     for line in lines:
         if not (is_amount(line.debit_minor) and is_amount(line.credit_minor)):
-            raise InvalidEntry('debit_minor and credit_minor must be non-negative integers.')
+            raise InvalidEntry(
+                f'debit_minor and credit_minor must be integers between 0 and {MAX_MINOR}.'
+            )
         if (line.debit_minor > 0) == (line.credit_minor > 0):
             raise InvalidEntry('Each line is a debit or a credit: exactly one side above zero.')
     return lines
@@ -60,6 +68,10 @@ def lock_accounts(account_ids):
     and waiting for the other.
     """
     account_ids = sorted(set(account_ids))
+    for account_id in account_ids:
+        # An id no bigint column can hold is an account that does not exist.
+        if not (isinstance(account_id, int) and 0 < account_id <= MAX_MINOR):
+            raise AccountNotFound(account_id)
     locked = Account.objects.select_for_update().filter(pk__in=account_ids).order_by('pk')
     accounts = {account.pk: account for account in locked}
     for account_id in account_ids:
@@ -85,9 +97,9 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
     (with lock_accounts, in this transaction) to check a rule of its own.
     """
     lines = checked(lines)
-    debits = defaultdict(int)
-    credits = defaultdict(int)
-    changes = defaultdict(int)
+    debits: defaultdict[str, int] = defaultdict(int)
+    credits: defaultdict[str, int] = defaultdict(int)
+    changes: defaultdict[int, int] = defaultdict(int)
     for line in lines:
         account = accounts[line.account_id]
         debits[account.currency] += line.debit_minor
@@ -103,6 +115,8 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
         account.balance_minor += change
         if account.balance_minor < 0 and not account.may_go_negative:
             raise InsufficientFunds(f'Account {account.pk} does not hold {-change}.')
+        if abs(account.balance_minor) > MAX_MINOR:
+            raise BalanceLimitExceeded(f'Account {account.pk} cannot hold a balance that large.')
 
     for account_id, change in changes.items():
         if change:
@@ -160,7 +174,7 @@ def trial_balance(as_of=None):
     `as_of` keeps entries dated on or before that day.
     """
     accounts = list(with_line_totals(Account.objects.order_by('code', 'pk'), as_of))
-    totals = defaultdict(lambda: {'debit_minor': 0, 'credit_minor': 0})
+    totals: defaultdict[str, dict[str, int]] = defaultdict(lambda: {'debit_minor': 0, 'credit_minor': 0})
     for account in accounts:
         totals[account.currency]['debit_minor'] += account.debit_minor
         totals[account.currency]['credit_minor'] += account.credit_minor

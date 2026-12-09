@@ -25,5 +25,58 @@ services:
     ports:
       - "127.0.0.1:56379:6379"
 
+  # The application as it would be deployed, behind the profile "app":
+  #
+  #     SECRET_KEY=... docker compose --profile app up --build
+  #
+  # It listens on plain HTTP and expects a TLS-terminating proxy in front
+  # that sets X-Forwarded-Proto. Without one, every path except /healthz
+  # answers with a redirect to https.
+  migrate:
+    profiles: [app]
+    build: .
+    command: python manage.py migrate
+    environment: &app-environment
+      SECRET_KEY: ${SECRET_KEY:-}
+      ALLOWED_HOSTS: localhost,127.0.0.1
+      TRUST_PROXY_HEADERS: "1"
+      DB_NAME: financialapipy
+      DB_USER: financialapipy
+      DB_PASSWORD: financialapipy
+      DB_HOST: db
+      DB_PORT: "5432"
+      CELERY_BROKER_URL: redis://redis:6379/0
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    profiles: [app]
+    build: .
+    environment: *app-environment
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    profiles: [app]
+    build: .
+    command: celery -A financial_services worker --loglevel=info
+    environment: *app-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+
 volumes:
   pgdata:

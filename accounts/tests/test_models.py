@@ -1,6 +1,7 @@
 import pytest
 from django.db import IntegrityError, transaction
 from django.db.models import F, ProtectedError
+
 from accounts.models import Account, Transfer
 
 pytestmark = pytest.mark.django_db

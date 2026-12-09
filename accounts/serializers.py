@@ -1,5 +1,6 @@
-from accounts.models import Account, BankTransaction, JournalEntry, JournalLine, Transfer
 from rest_framework import serializers
+
+from accounts.models import Account, BankTransaction, JournalEntry, JournalLine, Transfer
 
 
 class AccountSerializer(serializers.ModelSerializer):
