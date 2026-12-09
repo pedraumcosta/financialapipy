@@ -1,7 +1,8 @@
+import datetime
 import importlib
 
 import pytest
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 
 backfill = importlib.import_module('accounts.migrations.0005_backfill_balance_minor')
@@ -136,3 +137,43 @@ def test_opening_balance_migration_is_reversible(migrate_accounts):
     Account = migrate_accounts(BEFORE_LEDGER)
 
     assert list(Account.objects.values_list('pk', 'balance_minor')) == [(casper.pk, 100000)]
+
+
+# Reconciliation: the matched_entry column becomes match rows
+
+
+@pytest.mark.django_db(transaction=True)
+def test_matched_entries_become_confirmed_matches_and_back(migrate_accounts):
+    before = '0017_approvals_and_account_access'
+    migrate_accounts(before)
+    state = MigrationExecutor(connection).loader.project_state([('accounts', before)]).apps
+    Account, JournalEntry, JournalLine, BankTransaction = (
+        state.get_model('accounts', name) for name in ('Account', 'JournalEntry', 'JournalLine', 'BankTransaction')
+    )
+    today = datetime.date(2026, 12, 9)
+    with transaction.atomic():
+        cash = Account.objects.create(name='Cash', balance_minor=500)
+        sales = Account.objects.create(name='Sales', type='revenue', balance_minor=500)
+        entry = JournalEntry.objects.create(entry_date=today, memo='Sale')
+        JournalLine.objects.create(entry=entry, account=cash, debit_minor=500, currency='USD')
+        JournalLine.objects.create(entry=entry, account=sales, credit_minor=500, currency='USD')
+        matched = BankTransaction.objects.create(
+            bank_account=cash, external_id='a', posted_on=today, amount_minor=500, matched_entry=entry
+        )
+        unmatched = BankTransaction.objects.create(bank_account=cash, external_id='b', posted_on=today, amount_minor=7)
+
+    migrate_accounts.to_latest()
+    from accounts import bank
+    from accounts.models import BankMatch
+
+    match = BankMatch.objects.get()
+    assert (match.status, match.rule, match.bank_account_id) == ('confirmed', 'exact', cash.pk)
+    assert match.signature == bank.signature([matched.pk], [entry.pk])
+    assert set(match.items.values_list('bank_transaction_id', 'entry_id', 'active')) == {
+        (matched.pk, None, True),
+        (None, entry.pk, True),
+    }
+    assert [line.pk for line in bank.unmatched_lines(cash.pk)] == [unmatched.pk]
+
+    BankTransaction = migrate_accounts(before, model='BankTransaction')
+    assert dict(BankTransaction.objects.values_list('external_id', 'matched_entry_id')) == {'a': entry.pk, 'b': None}

@@ -216,15 +216,11 @@ class BankTransaction(models.Model):
     # Signed: positive is money in, negative is money out.
     amount_minor = models.BigIntegerField()
     description = models.TextField(blank=True)
-    # The journal entry this bank line was matched to. One-to-one, so an
-    # entry explains at most one bank line.
-    matched_entry = models.OneToOneField(
-        JournalEntry,
-        null=True,
-        blank=True,
-        on_delete=models.PROTECT,
-        related_name='bank_transaction',
-    )
+    # True when the feed gave no id for the line and one was derived from its content.
+    generated_id = models.BooleanField(default=False)
+    # Set when the bank later sent the same id with different content. The
+    # earlier content is in BankTransactionRevision.
+    corrected_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -449,3 +445,114 @@ class DraftLine(models.Model):
                 name='draft_line_has_exactly_one_side',
             ),
         ]
+
+
+class BankTransactionRevision(models.Model):
+    """What a bank line said before the bank corrected it."""
+
+    bank_transaction = models.ForeignKey(BankTransaction, on_delete=models.CASCADE, related_name='revisions')
+    posted_on = models.DateField()
+    amount_minor = models.BigIntegerField()
+    description = models.TextField(blank=True)
+    replaced_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'bank_transaction_revision'
+
+
+class BankMatch(models.Model):
+    """
+    The statement that some bank lines and some journal entries are the same
+    money: one to one, one to many, or many to many, as long as the amounts
+    agree. The matcher only suggests; a person confirms or rejects.
+    """
+
+    class Status(models.TextChoices):
+        SUGGESTED = 'suggested'
+        CONFIRMED = 'confirmed'
+        REJECTED = 'rejected'
+
+    class Rule(models.TextChoices):
+        EXACT = 'exact'  # one bank line, one entry, same amount
+        SUM = 'sum'  # one bank line, several entries that add up to it
+        MANUAL = 'manual'  # chosen by a person
+        POSTED = 'posted'  # the entry was posted from the bank line
+
+    bank_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='bank_matches')
+    status = models.CharField(max_length=9, choices=Status.choices, default=Status.SUGGESTED)
+    rule = models.CharField(max_length=6, choices=Rule.choices)
+    # Identifies the set of lines and entries, so that a rejected suggestion is not made again.
+    signature = models.CharField(max_length=64)
+    note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name='+'
+    )
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name='+'
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'bank_match'
+        permissions = [
+            ('reconcile', 'Can confirm, reject and create bank matches'),
+        ]
+        indexes = [
+            models.Index(fields=['bank_account', 'status'], name='bank_match_account_status'),
+            models.Index(fields=['signature'], name='bank_match_signature'),
+        ]
+
+
+class BankMatchItem(models.Model):
+    """
+    One member of a match: a bank line or a journal entry. While the match
+    is suggested or confirmed the item is active, and a bank line, or an
+    entry on a given bank account, is in at most one active match. An entry
+    that moves money between two bank accounts can be matched once on each.
+    """
+
+    match = models.ForeignKey(BankMatch, on_delete=models.CASCADE, related_name='items')
+    bank_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='+')
+    bank_transaction = models.ForeignKey(
+        BankTransaction, null=True, blank=True, on_delete=models.PROTECT, related_name='match_items'
+    )
+    entry = models.ForeignKey(JournalEntry, null=True, blank=True, on_delete=models.PROTECT, related_name='match_items')
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        db_table = 'bank_match_item'
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(bank_transaction__isnull=False, entry__isnull=True)
+                | Q(bank_transaction__isnull=True, entry__isnull=False),
+                name='bank_match_item_is_a_line_or_an_entry',
+            ),
+            models.UniqueConstraint(
+                fields=['bank_transaction'],
+                condition=Q(active=True, bank_transaction__isnull=False),
+                name='bank_line_in_one_active_match',
+            ),
+            models.UniqueConstraint(
+                fields=['bank_account', 'entry'],
+                condition=Q(active=True, entry__isnull=False),
+                name='entry_in_one_active_match_per_bank_account',
+            ),
+        ]
+
+
+class FailedTask(models.Model):
+    """
+    A background task that failed after all its retries: the dead-letter
+    list. Nothing is lost silently; `manage.py retry_failed_tasks` sends
+    them again.
+    """
+
+    name = models.CharField(max_length=255)
+    args = models.JSONField(default=list)
+    error = models.TextField()
+    failed_at = models.DateTimeField(auto_now_add=True)
+    retried_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'failed_task'

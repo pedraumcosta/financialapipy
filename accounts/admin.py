@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from accounts.models import Account, BankTransaction, JournalEntry, JournalLine, Transfer
+from accounts.models import Account, BankMatch, BankTransaction, FailedTask, JournalEntry, JournalLine, Transfer
 
 
 class ReadOnly:
@@ -45,5 +45,16 @@ class TransferAdmin(ReadOnly, admin.ModelAdmin):
 
 @admin.register(BankTransaction)
 class BankTransactionAdmin(ReadOnly, admin.ModelAdmin):
-    list_display = ('id', 'bank_account', 'external_id', 'posted_on', 'amount_minor', 'matched_entry')
+    list_display = ('id', 'bank_account', 'external_id', 'posted_on', 'amount_minor', 'corrected_at')
     list_filter = ('posted_on',)
+
+
+@admin.register(BankMatch)
+class BankMatchAdmin(ReadOnly, admin.ModelAdmin):
+    list_display = ('id', 'bank_account', 'status', 'rule', 'created_at', 'decided_by')
+    list_filter = ('status', 'rule')
+
+
+@admin.register(FailedTask)
+class FailedTaskAdmin(ReadOnly, admin.ModelAdmin):
+    list_display = ('id', 'name', 'args', 'failed_at', 'retried_at')

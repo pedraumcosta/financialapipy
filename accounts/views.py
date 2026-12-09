@@ -4,9 +4,17 @@ from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
 
 from accounts import access, approvals, bank, ledger, periods
-from accounts.errors import DraftNotFound, PeriodNotFound
+from accounts.errors import DraftNotFound, MatchNotFound, PeriodNotFound
 from accounts.idempotency import idempotent
-from accounts.models import Account, AccountingPeriod, BankTransaction, DraftEntry, JournalEntry, Transfer
+from accounts.models import (
+    Account,
+    AccountingPeriod,
+    BankMatch,
+    BankTransaction,
+    DraftEntry,
+    JournalEntry,
+    Transfer,
+)
 from accounts.pagination import NewestFirst, OldestFirst
 from accounts.permissions import (
     CanApprove,
@@ -14,6 +22,7 @@ from accounts.permissions import (
     CanManageAccess,
     CanPost,
     CanPrepare,
+    CanReconcile,
     CanReverse,
 )
 from accounts.search import search_entries
@@ -24,6 +33,8 @@ from accounts.serializers import (
     ApprovalSerializer,
     BankImportResultSerializer,
     BankImportSerializer,
+    BankMatchQuerySerializer,
+    BankMatchSerializer,
     BankTransactionQuerySerializer,
     BankTransactionSerializer,
     DecisionNoteSerializer,
@@ -33,9 +44,13 @@ from accounts.serializers import (
     EntrySearchSerializer,
     ErrorSerializer,
     JournalEntrySerializer,
+    ManualMatchSerializer,
     PeriodCloseSerializer,
     PeriodSerializer,
+    PostedFromBankLineSerializer,
+    PostFromBankLineSerializer,
     ReversalRequestSerializer,
+    SuggestedSerializer,
     TransferRequestSerializer,
     TransferSerializer,
     TrialBalanceQuerySerializer,
@@ -139,6 +154,39 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(
+        summary='Post the entry an unmatched bank line calls for, and match the two',
+        parameters=[ID, OpenApiParameter('line_id', int, OpenApiParameter.PATH), IDEMPOTENCY_KEY],
+        request=PostFromBankLineSerializer,
+        responses={201: PostedFromBankLineSerializer, **REFUSED},
+    )
+    @action(detail=True, methods=['post'], url_path=r'bank-transactions/(?P<line_id>[0-9]+)/post')
+    @idempotent
+    def post_bank_line(self, request, pk, line_id):
+        data = validated(PostFromBankLineSerializer, request.data)
+        entry, match = bank.post_from_bank_line(
+            int(pk),
+            int(line_id),
+            data['account'],
+            request.user,
+            memo=data.get('memo'),
+            entry_date=data.get('entry_date'),
+        )
+        entry = JournalEntry.objects.select_related('reversed_by').prefetch_related('lines').get(pk=entry.pk)
+        body = {'entry': JournalEntrySerializer(entry).data, 'match': BankMatchSerializer(match).data}
+        return Response(body, status=status.HTTP_201_CREATED)
+
+    @extend_schema(
+        summary='Run the matcher for this bank account now; it only suggests',
+        parameters=[ID],
+        request=None,
+        responses={200: SuggestedSerializer, 404: ErrorSerializer, 422: ErrorSerializer},
+    )
+    @action(detail=True, methods=['post'], url_path='suggest-matches', permission_classes=[CanReconcile])
+    def suggest_matches(self, request, pk):
+        bank.bank_account(pk)
+        return Response({'suggested': bank.suggest_matches(int(pk))})
+
+    @extend_schema(
         methods=['get'],
         summary='Whether the account is restricted, and who may post to it',
         parameters=[ID],
@@ -186,7 +234,7 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
     )
     @extend_schema(
         methods=['post'],
-        summary='Import a bank feed; lines already stored are skipped',
+        summary='Import a bank feed; stored lines are skipped, corrected ones are updated',
         parameters=[ID],
         request=BankImportSerializer,
         responses={200: BankImportResultSerializer, 404: ErrorSerializer, 422: ErrorSerializer},
@@ -197,19 +245,23 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
             # No Idempotency-Key here: the import is idempotent by its data.
             # The bank's own id for each line is the key.
             lines = validated(BankImportSerializer, request.data)['transactions']
-            imported = bank.import_bank_transactions(pk, lines)
+            result = bank.import_bank_transactions(pk, lines)
+            changed = len(result['imported']) + len(result['corrected'])
             return Response(
                 {
                     'received': len(lines),
-                    'imported': len(imported),
-                    'duplicates': len(lines) - len(imported),
+                    'imported': len(result['imported']),
+                    'corrected': len(result['corrected']),
+                    'duplicates': len(lines) - changed,
                 }
             )
 
-        matched = validated(BankTransactionQuerySerializer, request.query_params)['matched']
-        lines = BankTransaction.objects.filter(bank_account=self.get_account())
-        if matched is not None:
-            lines = lines.filter(matched_entry__isnull=not matched)
+        state = validated(BankTransactionQuerySerializer, request.query_params).get('state')
+        lines = bank.with_match(BankTransaction.objects.filter(bank_account=self.get_account()))
+        if state == 'unmatched':
+            lines = lines.filter(match_status__isnull=True)
+        elif state:
+            lines = lines.filter(match_status=state)
         paginator = NewestFirst()
         page = paginator.paginate_queryset(lines, request, view=self)
         return paginator.get_paginated_response(BankTransactionSerializer(page, many=True).data)
@@ -395,6 +447,73 @@ class DraftViewSet(IntegerIds, viewsets.GenericViewSet):
     def withdraw(self, request, pk):
         approvals.withdraw_draft(pk, request.user)
         return Response(DraftEntrySerializer(self.get_draft(pk)).data)
+
+
+@extend_schema_view(
+    list=extend_schema(
+        summary='List matches between bank lines and entries, newest first',
+        parameters=[BankMatchQuerySerializer],
+    ),
+    retrieve=extend_schema(
+        summary='Read a match', parameters=[ID], responses={200: BankMatchSerializer, 404: ErrorSerializer}
+    ),
+    create=extend_schema(
+        summary='Match bank lines and entries by hand; the amounts must agree',
+        request=ManualMatchSerializer,
+        responses={201: BankMatchSerializer, **REFUSED},
+    ),
+    confirm=extend_schema(
+        summary='Confirm a suggested match',
+        parameters=[ID],
+        request=None,
+        responses={200: BankMatchSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+    reject=extend_schema(
+        summary='Reject a suggestion, or undo a confirmed match; its lines and entries become free',
+        parameters=[ID],
+        request=DecisionNoteSerializer,
+        responses={200: BankMatchSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+)
+class BankMatchViewSet(IntegerIds, viewsets.GenericViewSet):
+    serializer_class = BankMatchSerializer
+    pagination_class = NewestFirst
+    permission_classes = [CanReconcile]
+
+    def get_match(self, pk):
+        try:
+            return BankMatch.objects.prefetch_related('items').get(pk=pk)
+        except BankMatch.DoesNotExist:
+            raise MatchNotFound(pk)
+
+    def list(self, request):
+        filters = validated(BankMatchQuerySerializer, request.query_params)
+        matches = BankMatch.objects.prefetch_related('items')
+        if 'account' in filters:
+            matches = matches.filter(bank_account_id=filters['account'])
+        if 'status' in filters:
+            matches = matches.filter(status=filters['status'])
+        page = self.paginate_queryset(matches)
+        return self.get_paginated_response(BankMatchSerializer(page, many=True).data)
+
+    def retrieve(self, request, pk):
+        return Response(BankMatchSerializer(self.get_match(pk)).data)
+
+    def create(self, request):
+        data = validated(ManualMatchSerializer, request.data)
+        match = bank.manual_match(data['account'], data['bank_transactions'], data['entries'], request.user)
+        return Response(BankMatchSerializer(self.get_match(match.pk)).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    def confirm(self, request, pk):
+        bank.confirm_match(pk, request.user)
+        return Response(BankMatchSerializer(self.get_match(pk)).data)
+
+    @action(detail=True, methods=['post'])
+    def reject(self, request, pk):
+        data = validated(DecisionNoteSerializer, request.data)
+        bank.reject_match(pk, request.user, note=data['note'])
+        return Response(BankMatchSerializer(self.get_match(pk)).data)
 
 
 @extend_schema_view(
