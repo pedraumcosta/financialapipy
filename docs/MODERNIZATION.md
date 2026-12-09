@@ -17,6 +17,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 13. [Milestone 9: reconciliation](#13-milestone-9-reconciliation)
 14. [Milestone 10: receivables and payables](#14-milestone-10-receivables-and-payables)
 15. [Milestone 11, part one: entities](#15-milestone-11-part-one-entities)
+16. [Milestone 11, part two: currencies](#16-milestone-11-part-two-currencies)
 
 ## 1. Defects in the 2021 code
 
@@ -646,3 +647,44 @@ Tests: 300, up from 287.
 - **Periods are shared by all entities.**
 - **Intercompany transfers need one currency**, and nothing settles a balance except another transfer.
 - **No consolidated report yet**, and no currency conversion: the next part.
+
+## 16. Milestone 11, part two: currencies
+
+Branch `modernize/m11b-currencies`. The decisions are in [adr/0009-currencies-revaluation-and-consolidation.md](adr/0009-currencies-revaluation-and-consolidation.md). This closes "currencies" in section 5, which had stood since milestone 1.
+
+### What changed
+
+- **Decimal places per currency** (`currency`, with the ISO 4217 exceptions built in) and **dated exchange rates** (`exchange_rate`).
+- **A line carries a base amount**: `debit_base` and `credit_base`, in the base currency of the account's entity, `NULL` when they equal the amount. No existing row was rewritten.
+- **An entry balances within each entity in base amounts.** The per-currency rule is gone, in the service and in the trigger. An entry in two currencies is now possible.
+- **Conversion** at the rate of the entry's date, half to even, with a rule for the rounding difference. A missing rate is a refusal, `rate_not_found`.
+- **Exchange** between two asset accounts of an entity in different currencies.
+- **Revaluation**: one entry brings the base value of every foreign asset and liability of an entity to the rate of a date, against `FX-GAIN` and `FX-LOSS`.
+- **The year-end close** empties foreign income accounts in both columns.
+- **Consolidation**: a report of an entity and its subsidiaries in one currency, with intercompany balances removed and the translation adjustment shown.
+- The trial balance has `base_totals` per entity, and `balanced` is about those.
+- Endpoints: `/api/v1/currencies`, `/exchange-rates`, `/exchanges`, `/entities/<id>/revalue`, `/entities/<id>/consolidation`.
+
+### What a test found
+
+The first version of the constraint "both base amounts or neither" was `(both NULL) OR (debit_base >= 0 AND credit_base >= 0)`. A test inserted a line with one base amount and the other `NULL`, expecting a refusal, and the insert went through: `credit_base >= 0` is unknown when `credit_base` is `NULL`, and a `CHECK` lets unknown pass. The constraint now says `IS NOT NULL` explicitly.
+
+### Checked
+
+- 100.00 euros bought for 110.00 dollars: the euro line stores 10,000 and a base of 11,000; the dollar line stores no base.
+- 0.33 + 0.34 against 0.67 euros at 1.0837: base amounts 36 + 37 and 73.
+- A foreign entry reversed after the rate moved from 1.10 to 1.50: the account returns to zero in both columns.
+- Revaluation at 1.20 of 150.00 euros carried at 165.00 and a loan of 50.00 carried at 55.00: a gain of 15.00 and a loss of 5.00; the balances in euros unchanged; a second run posts nothing.
+- An invoice issued at 1.10 and paid at 1.20: the control account is left at zero euros and minus 10.00 dollars, and revaluation posts the 10.00 as a gain.
+- A dollar parent and a euro subsidiary with an intercompany loan: consolidated, the two intercompany accounts are removed and cancel exactly; with the rate at 1.20, cash translates at 1.20, the sale at 1.10, and the difference appears as the translation adjustment.
+
+Tests: 327, up from 300.
+
+### Deliberately missing after milestone 11
+
+- **No source of rates.** They are entered through the API.
+- **No triangulation**: a rate between two currencies must be stored in one direction or the other.
+- **Realized and unrealized differences share two accounts.**
+- **Consolidation is the minimum**: no minority interests, no elimination of intercompany revenue and expense, and it reads every line up to the date.
+- **Drafts and intercompany transfers** are single-currency.
+- **Lines posted in a foreign currency before this milestone** count at one to one until revalued.
