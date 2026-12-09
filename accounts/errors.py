@@ -70,3 +70,34 @@ class Busy(DomainError):
     """Another request holds a lock this one needs, and has held it for longer than the lock timeout."""
 
     code = 'busy'
+
+
+class PeriodNotFound(DomainError):
+    code = 'period_not_found'
+
+    def __init__(self, period_id):
+        super().__init__(f'Accounting period {period_id} does not exist.')
+
+
+class PeriodClosed(DomainError):
+    code = 'period_closed'
+
+
+class PeriodAlreadyClosed(DomainError):
+    code = 'period_already_closed'
+
+
+class PeriodNotClosed(DomainError):
+    code = 'period_not_closed'
+
+
+class PeriodOverlaps(DomainError):
+    code = 'period_overlaps'
+
+
+class InvalidPeriod(DomainError):
+    code = 'invalid_period'
+
+
+class AccountClosed(DomainError):
+    code = 'account_closed'

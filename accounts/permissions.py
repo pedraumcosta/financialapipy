@@ -4,6 +4,7 @@ which is granted to a user or to a group in the admin:
 
     accounts.post_entries     open accounts, post entries and transfers, import bank feeds
     accounts.reverse_entries  reverse a posted entry
+    accounts.close_periods    create, close and reopen accounting periods
 
 They are separate so that the person who prepares entries need not be the
 person who can undo them.
@@ -27,5 +28,8 @@ def read_or(permission):
     return ReadOrPermission
 
 
+CLOSE_PERIODS = 'accounts.close_periods'
+
 CanPost = read_or(POST_ENTRIES)
+CanClosePeriods = read_or(CLOSE_PERIODS)
 CanReverse = read_or(REVERSE_ENTRIES)

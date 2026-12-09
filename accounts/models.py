@@ -1,4 +1,6 @@
 from django.conf import settings
+from django.contrib.postgres.constraints import ExclusionConstraint
+from django.contrib.postgres.fields import DateRangeField, RangeBoundary, RangeOperators
 from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
@@ -42,6 +44,9 @@ class Account(models.Model):
     type = models.CharField(max_length=9, choices=AccountType.choices, default=AccountType.ASSET)
     balance_minor = models.BigIntegerField(default=0, validators=[MinValueValidator(0)])
     currency = models.CharField(max_length=3, default='USD', validators=[validate_currency_code])
+    # Set when the account is retired. A closed account keeps its history and
+    # takes no new lines; the database refuses them.
+    closed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -248,3 +253,90 @@ class IdempotencyKey(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['user', 'key'], name='idempotency_key_unique_per_user'),
         ]
+
+
+class DateRange(Func):
+    function = 'daterange'
+    output_field = DateRangeField()
+
+
+class AccountingPeriod(models.Model):
+    """
+    A span of dates that is either open or closed. No entry can be posted
+    with a date inside a closed period: the service refuses it and so does a
+    trigger. Dates that belong to no period are open.
+    """
+
+    name = models.CharField(max_length=64)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    closed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='+',
+    )
+    # The entry that moved the period's revenue and expenses to retained
+    # earnings, when the close was asked to do that.
+    closing_entry = models.OneToOneField(
+        JournalEntry,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='closes_period',
+    )
+
+    class Meta:
+        db_table = 'accounting_period'
+        permissions = [
+            ('close_periods', 'Can create, close and reopen accounting periods'),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(end_date__gte=F('start_date')),
+                name='accounting_period_ends_after_it_starts',
+            ),
+            # Two periods never share a day. A unique constraint compares
+            # values for equality; this compares ranges for overlap.
+            ExclusionConstraint(
+                name='accounting_period_no_overlap',
+                expressions=[
+                    (
+                        DateRange(
+                            'start_date',
+                            'end_date',
+                            RangeBoundary(inclusive_lower=True, inclusive_upper=True),
+                        ),
+                        RangeOperators.OVERLAPS,
+                    ),
+                ],
+            ),
+        ]
+
+    @property
+    def is_closed(self):
+        return self.closed_at is not None
+
+
+class PeriodEvent(models.Model):
+    """The history of a period: each close and each reopening, by whom and when."""
+
+    class Action(models.TextChoices):
+        CLOSED = 'closed'
+        REOPENED = 'reopened'
+
+    period = models.ForeignKey(AccountingPeriod, on_delete=models.CASCADE, related_name='events')
+    action = models.CharField(max_length=8, choices=Action.choices)
+    by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='+',
+    )
+    at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'accounting_period_event'

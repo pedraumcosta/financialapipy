@@ -17,6 +17,13 @@ from accounts import errors
 ERROR_STATUS = {
     errors.AccountNotFound: status.HTTP_404_NOT_FOUND,
     errors.EntryNotFound: status.HTTP_404_NOT_FOUND,
+    errors.PeriodNotFound: status.HTTP_404_NOT_FOUND,
+    errors.PeriodClosed: status.HTTP_409_CONFLICT,
+    errors.PeriodAlreadyClosed: status.HTTP_409_CONFLICT,
+    errors.PeriodNotClosed: status.HTTP_409_CONFLICT,
+    errors.PeriodOverlaps: status.HTTP_409_CONFLICT,
+    errors.AccountClosed: status.HTTP_409_CONFLICT,
+    errors.InvalidPeriod: status.HTTP_422_UNPROCESSABLE_ENTITY,
     errors.InsufficientFunds: status.HTTP_409_CONFLICT,
     errors.AccountNotEmpty: status.HTTP_409_CONFLICT,
     errors.AccountHasHistory: status.HTTP_409_CONFLICT,

@@ -10,18 +10,20 @@ changed.
 
 from collections import defaultdict, namedtuple
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from accounts.errors import (
+    AccountClosed,
     AccountNotFound,
     BalanceLimitExceeded,
     EntryAlreadyReversed,
     EntryNotFound,
     InsufficientFunds,
     InvalidEntry,
+    PeriodClosed,
     UnbalancedEntry,
 )
 from accounts.models import Account, JournalEntry, JournalLine
@@ -79,6 +81,15 @@ def lock_accounts(account_ids):
     return accounts
 
 
+# The name of the advisory lock that guards accounting periods. The trigger
+# that refuses an entry dated in a closed period takes it in shared mode, so
+# every posting holds it until it commits; closing or reopening a period
+# takes it exclusively (accounts/periods.py and a trigger of its own). A
+# close therefore waits for the postings in flight, and no posting reads a
+# period while it is changing. See migration 0016.
+PERIODS_LOCK = 'accounting-periods'
+
+
 def post_entry(lines, memo, entry_date=None, reverses=None, posted_by=None):
     """
     Post one balanced entry and return it. Either the entry, all its lines
@@ -99,8 +110,11 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
     debits: defaultdict[str, int] = defaultdict(int)
     credits: defaultdict[str, int] = defaultdict(int)
     changes: defaultdict[int, int] = defaultdict(int)
+    entry_date = entry_date or timezone.localdate()
     for line in lines:
         account = accounts[line.account_id]
+        if account.closed_at:
+            raise AccountClosed(f'Account {account.pk} is closed.')
         debits[account.currency] += line.debit_minor
         credits[account.currency] += line.credit_minor
         net_debit = line.debit_minor - line.credit_minor
@@ -120,12 +134,21 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
     for account_id, change in changes.items():
         if change:
             accounts[account_id].save(update_fields=['balance_minor', 'updated_at'])
-    entry = JournalEntry.objects.create(
-        entry_date=entry_date or timezone.localdate(),
-        memo=memo,
-        reverses=reverses,
-        posted_by=posted_by,
-    )
+    try:
+        entry = JournalEntry.objects.create(
+            entry_date=entry_date,
+            memo=memo,
+            reverses=reverses,
+            posted_by=posted_by,
+        )
+    except IntegrityError as error:
+        # The database is the one check of the period: asking first from
+        # here would cost every posting two more round trips. The failed
+        # insert has spoiled the transaction, and the error leaving the
+        # caller's atomic block rolls it back, balance updates included.
+        if 'journal_entry_period_open' in str(error) or 'accounting period' in str(error):
+            raise PeriodClosed(f'{entry_date} is in a closed accounting period.')
+        raise
     JournalLine.objects.bulk_create(
         JournalLine(
             entry=entry,
@@ -139,7 +162,7 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
     return entry
 
 
-def reverse_entry(entry_id, memo=None, posted_by=None):
+def reverse_entry(entry_id, memo=None, posted_by=None, entry_date=None):
     """
     Post the entry that undoes `entry_id`: the same lines with debits and
     credits swapped, linked to the original. An entry is reversed at most once.
@@ -159,6 +182,7 @@ def reverse_entry(entry_id, memo=None, posted_by=None):
             memo or f'Reversal of entry {entry.pk}: {entry.memo}',
             reverses=entry,
             posted_by=posted_by,
+            entry_date=entry_date,
         )
 
 
