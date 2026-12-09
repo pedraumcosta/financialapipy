@@ -57,6 +57,7 @@ The checks CI runs, locally:
 ruff check .
 ruff format --check .
 mypy
+pip-audit --require-hashes -r requirements.lock
 python manage.py spectacular --validate --fail-on-warn --file /tmp/openapi.yml
 python manage.py makemigrations --check --dry-run
 python manage.py check_migrations
@@ -66,14 +67,20 @@ pytest
 ### The API description and the admin
 `GET /api/v1/schema` is the OpenAPI 3 description, generated from the views; `/api/v1/docs` shows it as a page (log in at `/admin/` first, since nothing is public). The Django admin lists accounts, journal entries with their lines, transfers and bank lines, read-only: every change goes through the API.
 
+### Watching it run
+- `GET /healthz`: 200 when the process can reach its database.
+- `GET /metrics`: Prometheus metrics, with `Authorization: Bearer <METRICS_TOKEN>`. It does not exist unless that variable is set. Requests and latency by route, entries posted, refusals by code, lock timeouts, failed tasks.
+- Every response has `X-Request-ID`, and every log line the request caused carries it. Send your own and it is used.
+- Set `OTEL_EXPORTER_OTLP_ENDPOINT` to send traces to an OpenTelemetry collector, and `SENTRY_DSN` to report unhandled exceptions. Both are off by default. Traces carry SQL without its values; error reports carry no request body, cookies or user details.
+
 ### Background tasks
-One task exists: suggesting matches between imported bank lines and journal entries. A task that fails is retried and, if it keeps failing, listed in the admin under failed tasks; `python manage.py retry_failed_tasks` sends those again. With `CELERY_BROKER_URL` empty it runs inside the web process as soon as the import commits. To run it on a worker, start Redis with `docker compose up -d redis`, set the URL as shown in `.env.example`, and run `celery -A financial_services worker`.
+One task exists: suggesting matches between imported bank lines and journal entries. A task that fails is retried and, if it keeps failing, listed in the admin under failed tasks; `python manage.py retry_failed_tasks` sends those again. A second task deletes expired idempotency keys once a day; it is sent by `celery -A financial_services beat`. With `CELERY_BROKER_URL` empty it runs inside the web process as soon as the import commits. To run it on a worker, start Redis with `docker compose up -d redis`, set the URL as shown in `.env.example`, and run `celery -A financial_services worker`.
 
 ### As a container
 ```
 SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')" docker compose --profile app up --build
 ```
-This builds the image, runs the migrations once as the owner of the tables, and starts the web process (gunicorn, as a non-root user) and a Celery worker next to PostgreSQL and Redis. Web and worker connect to the database as a second role, set up by `python manage.py setup_app_role`, that can read and write rows and cannot truncate a table, change one, or drop a trigger. `GET /healthz` answers 200 when the process can reach its database.
+This builds the image, runs the migrations once as the owner of the tables, and starts the web process (gunicorn, as a non-root user) and a Celery worker next to PostgreSQL and Redis. The image installs exactly what `requirements.lock` lists, by hash. After changing `requirements.txt`, regenerate it with `pip-compile --generate-hashes --strip-extras --output-file requirements.lock requirements.txt`. Web and worker connect to the database as a second role, set up by `python manage.py setup_app_role`, that can read and write rows and cannot truncate a table, change one, or drop a trigger. `GET /healthz` answers 200 when the process can reach its database.
 
 With `DEBUG` off the application expects a TLS-terminating proxy in front of it: it redirects plain HTTP to HTTPS, sends HSTS and marks its cookies secure. Without a proxy, every path except `/healthz` answers with a redirect. To try the API directly, send the header the proxy would: `-H 'X-Forwarded-Proto: https'`.
 
@@ -89,6 +96,10 @@ python manage.py createsuperuser
 python manage.py drf_create_token <username>
 curl -H 'Authorization: Token <token>' http://localhost:8000/api/v1/accounts
 ```
+A token stops working 30 days after it was made (`TOKEN_TTL_DAYS`). `POST /api/v1/token/rotate`, made with a token, returns a new one and ends the old one.
+
+A user may make 600 requests a minute (`THROTTLE_USER`); over that is 429 with `Retry-After`. An address that fails to authenticate 20 times in a minute is turned away with 429 for the rest of it.
+
 Any authenticated user may read. Writing needs a Django permission, granted to a user or a group in the admin (`/admin/`):
 
 | Permission | Allows |
@@ -318,7 +329,8 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 |---|---|---|
 | 400 | | The body or the query could not be read as a request. The response lists the fields at fault. |
 | 400 | `invalid_idempotency_key` | The `Idempotency-Key` header is empty or longer than 255 characters. |
-| 401 | | No credentials, or a token that is not valid. |
+| 401 | | No credentials, or a token that is not valid or has expired. |
+| 429 | | Too many requests from this user, or too many failed authentications from this address. `Retry-After` says how long to wait. |
 | 403 | | The user lacks the permission. |
 | 404 | `account_not_found`, `entry_not_found`, `period_not_found`, `entity_not_found` | An account, entry, period or entity in the URL or the body does not exist. |
 | 409 | `account_code_taken` | The entity already has an account with that code. |
@@ -373,8 +385,8 @@ The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 - Approval is one step by one person: no chains, no amount thresholds. Account restrictions cover posting, not reading.
 - Without an `Idempotency-Key`, a request that is sent twice is executed twice.
 - Accounts are identified by their database primary key.
-- No metrics, tracing or error reporting; logs go to the standard streams.
-- Dependencies are pinned by version, without hashes or a lock file.
+- Metrics, traces and error reports exist; nothing alerts on them, and there are no dashboards.
+- Tokens are one per user, without scopes. The limit on failed authentication is per address.
 
 ## History
 - [docs/MODERNIZATION.md](docs/MODERNIZATION.md): the defects of 2021, and one section per milestone.

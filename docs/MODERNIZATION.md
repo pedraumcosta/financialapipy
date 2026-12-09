@@ -19,6 +19,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 15. [Milestone 11, part one: entities](#15-milestone-11-part-one-entities)
 16. [Milestone 11, part two: currencies](#16-milestone-11-part-two-currencies)
 17. [Milestone 12: hardening the database](#17-milestone-12-hardening-the-database)
+18. [Milestone 13: operations](#18-milestone-13-operations)
 
 ## 1. Defects in the 2021 code
 
@@ -717,3 +718,43 @@ Tests: 350, up from 327.
 - **The control accounts** for receivables and payables still take a row lock per posting.
 - **No ranking in search.**
 - **The owner's credentials** are as powerful as before. Who holds them is outside this repository.
+
+## 18. Milestone 13: operations
+
+Branch `modernize/m13-operations`. The decisions are in [adr/0011-operating-the-service.md](adr/0011-operating-the-service.md).
+
+### What changed
+
+- **Metrics** at `GET /metrics` for Prometheus, behind a bearer token: requests, latency, entries posted, refusals by code, lock timeouts, failed tasks, throttled requests. Summed across gunicorn's worker processes.
+- **A request id** on every response and every log line.
+- **Tracing**, optional, with OpenTelemetry: the request, its SQL statements without their values, and the tasks it sends.
+- **Error reporting**, optional, to Sentry: unhandled exceptions only, stripped of bodies, cookies, credentials and user details.
+- **Tokens expire** after 30 days and can be rotated at `POST /api/v1/token/rotate`.
+- **Rate limits**: 600 requests a minute per user, and 20 failed authentications a minute per address.
+- **A dependency lock with hashes** (`requirements.lock`), installed with `--require-hashes` in the image, checked and scanned in CI.
+- **The idempotency-key purge runs daily** from Celery beat.
+- **The type check covers the whole application.**
+
+This closes, from section 9: no metrics, tracing or error reporting; no dependency lock or vulnerability scan; a partial type check. From section 8: token handling is the minimum; no rate limiting. From section 7: nothing schedules the purge; no monitoring of the task.
+
+### What was found on the way
+
+- **The limit for callers without credentials never ran.** DRF authenticates before it throttles, so those callers got 401 and were never counted. The test expected 429 and got 401. It is now a middleware that counts 401s per address.
+- **Log lines for refused requests had no request id** under the real server. Django writes them after the middleware has returned, by which time the id had been reset. Seen in the container's log, then fixed and tested.
+- **The image did not build**: the metrics directory was created after the step that first imports the application.
+
+### Checked
+
+- The Compose profile was built from the lock file and started. Three gunicorn workers answered ten requests; `/metrics` reported the totals across them (7 requests to the account list, 3 health checks). Without the token it answered 401. Celery beat started with its scheduler.
+- A traced transfer of 4,242: every SQL statement is a child of the request's span and none contains 4242.
+- `pip-audit` on the lock: no known vulnerabilities in 59 packages on 2026-12-09.
+
+Tests: 363, up from 350.
+
+### Deliberately missing after milestone 13
+
+- **Nothing alerts.** No alert rules, no dashboards, no log aggregation.
+- **The failed-authentication limit is per address.** Many addresses defeat it; users behind one share it.
+- **Tokens are still DRF's**: one per user, no scopes, stored unhashed.
+- **No automated dependency updates.**
+- **Tracing and error reporting were tested in process**, with an in-memory exporter and a captured event, not against a collector or a Sentry server.
