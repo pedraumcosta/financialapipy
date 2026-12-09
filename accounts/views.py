@@ -3,11 +3,12 @@ from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
 
-from accounts import bank, ledger
+from accounts import bank, ledger, periods
+from accounts.errors import PeriodNotFound
 from accounts.idempotency import idempotent
-from accounts.models import Account, BankTransaction, JournalEntry, Transfer
+from accounts.models import Account, AccountingPeriod, BankTransaction, JournalEntry, Transfer
 from accounts.pagination import NewestFirst, OldestFirst
-from accounts.permissions import CanPost, CanReverse
+from accounts.permissions import CanClosePeriods, CanPost, CanReverse
 from accounts.search import search_entries
 from accounts.serializers import (
     AccountSerializer,
@@ -20,13 +21,23 @@ from accounts.serializers import (
     EntrySearchSerializer,
     ErrorSerializer,
     JournalEntrySerializer,
+    PeriodCloseSerializer,
+    PeriodSerializer,
     ReversalRequestSerializer,
     TransferRequestSerializer,
     TransferSerializer,
     TrialBalanceQuerySerializer,
     TrialBalanceSerializer,
 )
-from accounts.usecases import AccountNotFound, EntryNotFound, delete_account, open_account, transfer
+from accounts.usecases import (
+    AccountNotFound,
+    EntryNotFound,
+    close_account,
+    delete_account,
+    open_account,
+    reopen_account,
+    transfer,
+)
 
 # What the generated OpenAPI description says beyond what DRF can infer.
 IDEMPOTENCY_KEY = OpenApiParameter(
@@ -114,6 +125,26 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
     def destroy(self, request, pk):
         delete_account(pk)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(
+        summary='Retire an account that holds no money; it keeps its history and takes no new lines',
+        parameters=[ID],
+        request=None,
+        responses={200: AccountSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    )
+    @action(detail=True, methods=['post'])
+    def close(self, request, pk):
+        return Response(AccountSerializer(close_account(pk)).data)
+
+    @extend_schema(
+        summary='Reopen a closed account',
+        parameters=[ID],
+        request=None,
+        responses={200: AccountSerializer, 404: ErrorSerializer},
+    )
+    @action(detail=True, methods=['post'])
+    def reopen(self, request, pk):
+        return Response(AccountSerializer(reopen_account(pk)).data)
 
     @extend_schema(
         methods=['get'],
@@ -246,6 +277,53 @@ class EntryViewSet(IntegerIds, viewsets.GenericViewSet):
         data = validated(ReversalRequestSerializer, request.data)
         reversal = ledger.reverse_entry(pk, memo=data.get('memo'), posted_by=request.user)
         return Response(JournalEntrySerializer(self.get_entry(reversal.pk)).data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema_view(
+    list=extend_schema(summary='List accounting periods, oldest first'),
+    retrieve=extend_schema(summary='Read a period', parameters=[ID]),
+    create=extend_schema(
+        summary='Create an open period',
+        responses={201: PeriodSerializer, 409: ErrorSerializer, 422: ErrorSerializer},
+    ),
+    close=extend_schema(
+        summary='Close a period: no entry can be dated inside it afterwards',
+        parameters=[ID],
+        request=PeriodCloseSerializer,
+        responses={200: PeriodSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+    reopen=extend_schema(
+        summary='Reopen a closed period; its closing entry, if any, is reversed',
+        parameters=[ID],
+        request=None,
+        responses={200: PeriodSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+)
+class PeriodViewSet(IntegerIds, mixins.ListModelMixin, viewsets.GenericViewSet):
+    queryset = AccountingPeriod.objects.all()
+    serializer_class = PeriodSerializer
+    pagination_class = OldestFirst
+    permission_classes = [CanClosePeriods]
+
+    def retrieve(self, request, pk):
+        try:
+            return Response(PeriodSerializer(AccountingPeriod.objects.get(pk=pk)).data)
+        except AccountingPeriod.DoesNotExist:
+            raise PeriodNotFound(pk)
+
+    def create(self, request):
+        period = periods.create_period(**validated(PeriodSerializer, request.data))
+        return Response(PeriodSerializer(period).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    def close(self, request, pk):
+        data = validated(PeriodCloseSerializer, request.data)
+        period = periods.close_period(pk, closed_by=request.user, transfer_income=data['transfer_income'])
+        return Response(PeriodSerializer(period).data)
+
+    @action(detail=True, methods=['post'])
+    def reopen(self, request, pk):
+        return Response(PeriodSerializer(periods.reopen_period(pk, reopened_by=request.user)).data)
 
 
 @extend_schema(

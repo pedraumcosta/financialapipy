@@ -1,17 +1,18 @@
 from rest_framework import serializers
 
-from accounts.models import Account, BankTransaction, JournalEntry, JournalLine, Transfer
+from accounts.models import Account, AccountingPeriod, BankTransaction, JournalEntry, JournalLine, Transfer
 
 
 class AccountSerializer(serializers.ModelSerializer):
     class Meta:
         model = Account
-        fields = ('id', 'code', 'name', 'type', 'balance_minor', 'currency', 'created_at', 'updated_at')
+        fields = ('id', 'code', 'name', 'type', 'balance_minor', 'currency', 'closed_at', 'created_at', 'updated_at')
+        read_only_fields = ('closed_at',)
 
 
 class AccountUpdateSerializer(AccountSerializer):
     class Meta(AccountSerializer.Meta):
-        read_only_fields = ('code', 'type', 'balance_minor', 'currency')
+        read_only_fields = ('code', 'type', 'balance_minor', 'currency', 'closed_at')
 
     def update(self, instance, validated_data):
         instance.name = validated_data['name']
@@ -164,3 +165,14 @@ class ErrorSerializer(serializers.Serializer):
 
     code = serializers.CharField()
     detail = serializers.CharField()
+
+
+class PeriodSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AccountingPeriod
+        fields = ('id', 'name', 'start_date', 'end_date', 'closed_at', 'closed_by', 'closing_entry')
+        read_only_fields = ('closed_at', 'closed_by', 'closing_entry')
+
+
+class PeriodCloseSerializer(serializers.Serializer):
+    transfer_income = serializers.BooleanField(default=False)

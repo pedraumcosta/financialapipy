@@ -1,8 +1,10 @@
 from django.db import transaction
 from django.db.models import ProtectedError
+from django.utils import timezone
 
 from accounts import ledger
 from accounts.errors import (  # noqa: F401  (the errors are part of this module's interface)
+    AccountClosed,
     AccountHasHistory,
     AccountNotEmpty,
     AccountNotFound,
@@ -17,6 +19,7 @@ from accounts.errors import (  # noqa: F401  (the errors are part of this module
     InvalidEntry,
     NotABankAccount,
     NotAnAssetAccount,
+    PeriodClosed,
     SameAccount,
     UnbalancedEntry,
 )
@@ -96,6 +99,38 @@ def transfer(from_account_id, to_account_id, amount_minor, posted_by=None):
             currency=source.currency,
             entry=entry,
         )
+
+
+def locked_account(account_id):
+    try:
+        return Account.objects.select_for_update().get(pk=account_id)
+    except Account.DoesNotExist:
+        raise AccountNotFound(account_id)
+
+
+def close_account(account_id):
+    """
+    Retire an account that holds no money. It keeps its history and its
+    place in reports, and takes no new lines.
+    """
+    with transaction.atomic():
+        # Locked, as a posting locks it: no line can arrive between the
+        # balance check and the close.
+        account = locked_account(account_id)
+        if account.balance_minor != 0:
+            raise AccountNotEmpty(f'Account {account_id} still holds a balance.')
+        if not account.closed_at:
+            account.closed_at = timezone.now()
+            account.save(update_fields=['closed_at', 'updated_at'])
+        return account
+
+
+def reopen_account(account_id):
+    with transaction.atomic():
+        account = locked_account(account_id)
+        account.closed_at = None
+        account.save(update_fields=['closed_at', 'updated_at'])
+        return account
 
 
 def delete_account(account_id):

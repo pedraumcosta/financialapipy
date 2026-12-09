@@ -11,6 +11,7 @@ router.trailing_slash = '/?'
 router.register('accounts', views.AccountViewSet, basename='account')
 router.register('transfers', views.TransferViewSet, basename='transfer')
 router.register('entries', views.EntryViewSet, basename='entry')
+router.register('periods', views.PeriodViewSet, basename='period')
 
 urlpatterns = [
     path('api/v1/', include(router.urls)),

@@ -46,10 +46,13 @@ def migrate_accounts():
         state = MigrationExecutor(connection).loader.project_state(target)
         return state.apps.get_model('accounts', model)
 
-    yield migrate
+    def to_latest():
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
 
-    executor = MigrationExecutor(connection)
-    executor.migrate(executor.loader.graph.leaf_nodes())
+    migrate.to_latest = to_latest
+    yield migrate
+    to_latest()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -105,8 +108,9 @@ def test_opening_balance_migration_preserves_every_balance(migrate_accounts):
     }
 
     migrate_accounts(OPENING_BALANCES)
-    # Checked with the current code, which is what will read these rows.
-    migrate_accounts('0010_journal_triggers')
+    # Checked with the current code, which is what will read these rows, so
+    # on the current schema.
+    migrate_accounts.to_latest()
     from accounts import ledger
     from accounts.models import Account, JournalEntry
 
