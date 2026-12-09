@@ -1,0 +1,91 @@
+name: Release
+
+# A tag that starts with "v" builds the image, publishes it, and, if a
+# cluster is configured, rolls it out. docs/RELEASE.md describes each step
+# and how to go back.
+#
+# The deploy job has not run against a cluster: this repository has none.
+# It is written from the manifests in deploy/, which are validated in CI.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    needs: checks
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+
+  deploy:
+    needs: image
+    runs-on: ubuntu-latest
+    # Waits for whoever is allowed to approve this environment, and is
+    # skipped where no cluster is configured.
+    environment: production
+    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use the cluster
+        run: |
+          mkdir -p ~/.kube
+          printf '%s' "${{ secrets.KUBE_CONFIG }}" > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      # The image is named by its digest, not its tag: what was tested is
+      # what runs, whatever a tag points at later.
+      - name: Point the manifests at the image that was built
+        working-directory: deploy/base
+        run: kustomize edit set image financialapipy=${{ env.IMAGE }}@${{ needs.image.outputs.digest }}
+
+      # Before any new pod: the schema first, with the old code still
+      # running on it. That is why every migration must be one the previous
+      # release can live with (docs/RELEASE.md).
+      - name: Migrate
+        run: |
+          kubectl -n financialapipy delete job migrate --ignore-not-found
+          kubectl kustomize deploy/base | kubectl apply -f - --selector app.kubernetes.io/name=migrate
+          kubectl -n financialapipy wait --for=condition=complete --timeout=900s job/migrate
+
+      - name: Roll out
+        run: |
+          kubectl kustomize deploy/base | kubectl apply -f - --selector 'app.kubernetes.io/name!=migrate'
+          for workload in web worker beat; do
+            kubectl -n financialapipy rollout status deployment/$workload --timeout=300s
+          done
+
+      # A rollout that does not become ready is undone. The schema is not:
+      # the previous release runs on the new schema by the same rule as above.
+      - name: Go back if the rollout failed
+        if: failure()
+        run: |
+          for workload in web worker beat; do
+            kubectl -n financialapipy rollout undo deployment/$workload || true
+          done

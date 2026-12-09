@@ -26,7 +26,11 @@ LATENCY = Histogram(
 )
 ENTRIES_POSTED = Counter('ledger_entries_posted_total', 'Journal entries committed.')
 REFUSALS = Counter('ledger_refusals_total', 'Requests refused by a business rule.', ['code'])
-LOCK_TIMEOUTS = Counter('db_lock_timeouts_total', 'Statements cancelled after waiting too long for a lock.')
+RETRYABLE_ERRORS = Counter(
+    'db_retryable_errors_total',
+    'Requests answered 503 because the database asked for a retry.',
+    ['reason'],
+)
 TASK_FAILURES = Counter('task_failures_total', 'Background tasks that failed for good.', ['task'])
 THROTTLED = Counter('http_throttled_total', 'Requests turned away by the rate limit.')
 

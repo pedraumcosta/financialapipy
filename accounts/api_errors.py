@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
 
 from accounts import errors
-from accounts.observability import LOCK_TIMEOUTS, REFUSALS
+from accounts.observability import REFUSALS, RETRYABLE_ERRORS
 
 ERROR_STATUS = {
     errors.AccountNotFound: status.HTTP_404_NOT_FOUND,
@@ -83,19 +83,29 @@ def error_response(error):
     return response
 
 
-def is_lock_timeout(exception):
-    # PostgreSQL 55P03, lock_not_available: the statement waited for a lock
-    # for longer than lock_timeout and was cancelled.
+# PostgreSQL errors that mean "not now, and nothing was written; the same
+# request can be sent again":
+#   55P03 lock_not_available      waited longer than lock_timeout for a lock
+#   40001 serialization_failure   another transaction changed what this one read
+#                                 (only above the default isolation level)
+#   40P01 deadlock_detected       two transactions each held what the other needed
+RETRYABLE = {'55P03': 'lock timeout', '40001': 'serialization failure', '40P01': 'deadlock'}
+
+
+def retryable_reason(exception):
     cause = exception.__cause__
-    return isinstance(exception, OperationalError) and getattr(cause, 'sqlstate', None) == '55P03'
+    if isinstance(exception, OperationalError):
+        return RETRYABLE.get(getattr(cause, 'sqlstate', None) or '')
+    return None
 
 
 def exception_handler(exception, context):
     """DRF's handler, plus the business rules: a view can let a DomainError escape."""
     if isinstance(exception, errors.DomainError):
         return error_response(exception)
-    if is_lock_timeout(exception):
-        LOCK_TIMEOUTS.inc()
+    reason = retryable_reason(exception)
+    if reason:
+        RETRYABLE_ERRORS.labels(reason).inc()
         # Nothing was written: the transaction the statement was in is gone.
         # The client may send the same request again.
         return error_response(errors.Busy('Another request is using the same account. Try again.'))

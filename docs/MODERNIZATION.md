@@ -20,6 +20,8 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 16. [Milestone 11, part two: currencies](#16-milestone-11-part-two-currencies)
 17. [Milestone 12: hardening the database](#17-milestone-12-hardening-the-database)
 18. [Milestone 13: operations](#18-milestone-13-operations)
+19. [Milestone 14: load and deployment](#19-milestone-14-load-and-deployment)
+20. [What remains](#20-what-remains)
 
 ## 1. Defects in the 2021 code
 
@@ -758,3 +760,64 @@ Tests: 363, up from 350.
 - **Tokens are still DRF's**: one per user, no scopes, stored unhashed.
 - **No automated dependency updates.**
 - **Tracing and error reporting were tested in process**, with an in-memory exporter and a captured event, not against a collector or a Sentry server.
+
+## 19. Milestone 14: load and deployment
+
+Branch `modernize/m14-load-and-deploy`. The decisions are in [adr/0012-proof-under-load-and-deployment.md](adr/0012-proof-under-load-and-deployment.md); the release procedure is [RELEASE.md](RELEASE.md).
+
+### What changed
+
+- **A load test** (`loadtest/loadtest.py`) that ends with a verdict on the books, and runs in CI against the Compose profile.
+- **Tests for the three cases section 3 listed as not covered**: several processes (the load test), a delete racing a transfer in both orders, and isolation levels above the default.
+- **Serialization failures and deadlocks are a retryable 503**, like a lock timeout. They were a 500.
+- **Kubernetes manifests** (`deploy/base/`), rendered and validated against the Kubernetes schemas in CI.
+- **A release pipeline** (`.github/workflows/release.yml`) and its procedure, with the rule that makes a rollback safe.
+- The image runs as a numbered non-root user and starts with a read-only root filesystem.
+
+### Measured
+
+On 2026-12-09, against the Compose profile on this machine: PostgreSQL 16, three gunicorn workers connecting as the restricted role, 32 clients in 4 processes.
+
+| Run | Requests | A second | Median | p95 | p99 | Result |
+|---|---|---|---|---|---|---|
+| 20 accounts, 30 s | 7,498 | 249 | 127 ms | 152 ms | 179 ms | 3,836 transfers; 1,013 keyed requests sent three times each made one transfer; the accounts held 20,000,000 of 20,000,000 |
+| 3 accounts, 20 s | 4,497 | 221 | 141 ms | 166 ms | 297 ms | 2,316 transfers; 606 keyed requests each made one; 3,000,000 of 3,000,000 |
+
+No request was answered with anything but 200 or 201. The server's log has no deadlock. `verify_ledger` passed after each run.
+
+The latency is queueing, not work: 32 clients share three synchronous workers, so a request waits for about ten others. It is not a statement about capacity.
+
+Under REPEATABLE READ and under SERIALIZABLE, two transfers of 600 from an account holding 1,000, the second started before the first committed: the first succeeds; the second fails with SQLSTATE 40001; balances 400, 600 and 0; total 1,000.
+
+Tests: 368, up from 363.
+
+### Deliberately missing after milestone 14
+
+- **Nothing has been deployed.** The manifests are validated, not applied. The release job has not run.
+- **The load test is a correctness test**, twenty to thirty seconds long. No soak test, no capacity figure, no test with the database or Redis failing underneath.
+- **The service does not retry** a retryable error itself.
+- **No backup or restore.**
+
+## 20. What remains
+
+Sections 5 to 19 each end with what they left out. Collected, and with what later milestones closed removed, this is what stands between this repository and a system someone could keep their books in.
+
+**The product**
+- A fiscal calendar: periods that are generated, closed in order, and say which one ends a year. A close that checks something (bank lines reconciled, a review done) before it locks.
+- Approval beyond one step by one person: chains, thresholds, delegation, notification. Bills and entries posted from bank lines going through it.
+- Receivables and payables past the minimum: tax, credit notes, money on account, discounts, statements, reminders.
+- Reconciliation that learns: tolerance for fees, several bank lines to one entry, matching on text, automatic confirmation above some confidence.
+- Consolidation past the minimum: minority interests, elimination of intercompany revenue and expense, period balances so that it does not read every line.
+- A source of exchange rates, and triangulation between currencies.
+- Reading restricted by entity and by account, and an audit log of who read what.
+- Reports: a balance sheet, an income statement, a cash-flow statement. Only the trial balance, aging and consolidation exist.
+
+**The engineering**
+- A deployment that has carried traffic, with the database, Redis and the network defined in code.
+- Backup, restore and point-in-time recovery, and a rehearsal of them.
+- Alerting, dashboards and log aggregation on top of the metrics, traces and error reports.
+- A capacity test and a soak test.
+- Authentication for an API product: scopes, hashed tokens, single sign-on.
+- The blocking migrations of sections 9 and 17, which are documented and not rewritten.
+
+Nothing in the first list is a small job, and none of it was the aim. The aim was to take a prototype that was wrong in specific, demonstrable ways and replace each wrong thing with one that can be shown to be right, by a test or a measurement that is in the repository.

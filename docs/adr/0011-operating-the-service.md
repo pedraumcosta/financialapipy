@@ -9,7 +9,7 @@ After milestone 5 the service could be built and started, and said nothing about
 
 ## Decision 1: a few metrics with bounded labels
 
-`GET /metrics` serves Prometheus metrics: requests by method, route and status; a latency histogram by method and route; entries posted; refusals by code; lock timeouts; tasks that failed for good; requests turned away by the rate limit.
+`GET /metrics` serves Prometheus metrics: requests by method, route and status; a latency histogram by method and route; entries posted; refusals by code; database retries; tasks that failed for good; requests turned away by the rate limit.
 
 Every label has a small, fixed set of values. The route is the URL pattern, not the path: one series for `accounts/<id>` however many accounts there are. A label that can take any value creates a series per value, and that is the usual way a metrics system is brought down by the thing it watches.
 

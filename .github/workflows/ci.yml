@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  # So that a release runs exactly these checks before it builds.
+  workflow_call:
 
 permissions:
   contents: read
@@ -89,6 +91,49 @@ jobs:
 
       - name: The image builds
         run: docker build --tag financialapipy .
+
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Rendered with kustomize and checked against the Kubernetes schemas.
+      # No cluster is involved.
+      - name: The Kubernetes manifests are valid
+        run: |
+          kubectl kustomize deploy/base > /tmp/rendered.yaml
+          docker run --rm -i ghcr.io/yannh/kubeconform:v0.8.0 -strict -summary -kubernetes-version 1.31.0 - < /tmp/rendered.yaml
+
+  load:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The service as it would be deployed: three gunicorn workers on the
+      # restricted database role, behind PostgreSQL and Redis.
+      - name: Start the service
+        env:
+          THROTTLE_USER: 100000000/min
+        run: |
+          export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          docker compose --profile app up -d --build --wait
+
+      - name: Thirty-two clients for twenty seconds, then check the books
+        run: |
+          docker compose --profile app exec -T -e DJANGO_SUPERUSER_PASSWORD=unused web \
+            python manage.py createsuperuser --noinput --username loadtest --email loadtest@example.com
+          token="$(docker compose --profile app exec -T web python manage.py drf_create_token loadtest | awk '{print $3}')"
+          python loadtest/loadtest.py --token "$token" --seconds 20
+          docker compose --profile app exec -T -e DB_USER=financialapipy -e DB_PASSWORD=financialapipy web \
+            python manage.py verify_ledger
+
+      - name: The service's log, if anything failed
+        if: failure()
+        run: docker compose --profile app logs --tail 200
 
   audit:
     runs-on: ubuntu-latest
