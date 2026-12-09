@@ -89,6 +89,11 @@ SPECTACULAR_SETTINGS = {
     'VERSION': '1.0.0',
     'SCHEMA_PATH_PREFIX': '/api/v1',
     'SERVE_INCLUDE_SCHEMA': False,
+    # Two fields are called `kind`; these give their choices a name each.
+    'ENUM_NAME_OVERRIDES': {
+        'PartyKindEnum': 'accounts.models.Party.Kind',
+        'DocumentKindEnum': 'accounts.models.Invoice.Kind',
+    },
     # Like everything else, the description is for users of the API.
     'SERVE_PERMISSIONS': ['rest_framework.permissions.IsAuthenticated'],
     'POSTPROCESSING_HOOKS': [

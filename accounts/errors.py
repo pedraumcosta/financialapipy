@@ -154,3 +154,52 @@ class MatchAlreadyDecided(DomainError):
 
 class MatchDoesNotBalance(DomainError):
     code = 'match_does_not_balance'
+
+
+class PartyNotFound(DomainError):
+    code = 'party_not_found'
+
+    def __init__(self, party_id):
+        super().__init__(f'Party {party_id} does not exist.')
+
+
+class InvoiceNotFound(DomainError):
+    code = 'invoice_not_found'
+
+    def __init__(self, invoice_id):
+        super().__init__(f'Invoice {invoice_id} does not exist.')
+
+
+class PaymentNotFound(DomainError):
+    code = 'payment_not_found'
+
+    def __init__(self, payment_id):
+        super().__init__(f'Payment {payment_id} does not exist.')
+
+
+class InvalidInvoice(DomainError):
+    code = 'invalid_invoice'
+
+
+class InvoiceNotDraft(DomainError):
+    code = 'invoice_not_draft'
+
+
+class InvoiceNotOpen(DomainError):
+    code = 'invoice_not_open'
+
+
+class InvoiceHasPayments(DomainError):
+    code = 'invoice_has_payments'
+
+
+class InvalidPayment(DomainError):
+    code = 'invalid_payment'
+
+
+class PaymentExceedsInvoice(DomainError):
+    code = 'payment_exceeds_invoice'
+
+
+class PaymentAlreadyVoided(DomainError):
+    code = 'payment_already_voided'

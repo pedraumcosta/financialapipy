@@ -1,6 +1,6 @@
 from django.core.management.base import BaseCommand, CommandError
 
-from accounts import ledger
+from accounts import ledger, receivables
 
 
 class Command(BaseCommand):
@@ -17,6 +17,11 @@ class Command(BaseCommand):
                 problems.append(
                     f'{total["currency"]}: debits are {total["debit_minor"]}, credits are {total["credit_minor"]}'
                 )
+        for difference in receivables.tie_out():
+            problems.append(
+                f'{difference["account"]}: the ledger says {difference["ledger"]}, '
+                f'open documents add up to {difference["subledger"]}'
+            )
         if problems:
             raise CommandError('\n'.join(problems))
         self.stdout.write('The ledger is sound.')
