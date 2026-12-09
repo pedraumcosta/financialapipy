@@ -14,6 +14,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 10. [Closing pass](#10-closing-pass)
 11. [Milestone 7: periods and the close](#11-milestone-7-periods-and-the-close)
 12. [Milestone 8: approvals](#12-milestone-8-approvals)
+13. [Milestone 9: reconciliation](#13-milestone-9-reconciliation)
 
 ## 1. Defects in the 2021 code
 
@@ -546,3 +547,38 @@ Tests: 250, up from 231.
 - **Reading is not restricted.** A restricted account and its lines are visible to every authenticated user.
 - **Nothing reviews how permissions are granted.** A user with `post_entries` bypasses approval by design.
 - **No notification** to approvers that something is waiting.
+
+## 13. Milestone 9: reconciliation
+
+Branch `modernize/m9-reconciliation`. The decisions are in [adr/0006-reconciliation-as-a-workflow.md](adr/0006-reconciliation-as-a-workflow.md). This milestone replaces the matching of section 7 and closes that section's missing items about bank lines, matching and task failures. Scheduling the key purge and monitoring the task are left for the operations milestone.
+
+### What changed
+
+- **Matches are rows** (`bank_match`, `bank_match_item`) with any number of bank lines and entries, whose amounts must agree. The one-to-one column `matched_entry` is removed in three migrations, with existing matches converted.
+- **The matcher only suggests.** A person confirms or rejects, with a permission of its own, `accounts.reconcile`. A rejected suggestion is not made again.
+- **One bank line for several entries**: when no single entry has the amount, the matcher tries sums of two or three.
+- **An entry between two bank accounts** can be matched on each. Section 7's design allowed one side only.
+- **Manual matches** of any shape that adds up.
+- **Posting from a bank line** that has no entry: one call posts the entry and records the match.
+- **Corrections from the bank**: a stored id with new content updates the line, keeps the old content as a revision and, if the amount changed, rejects the match the line was in. The journal is never touched.
+- **Feeds without ids**: an id is derived from each line's content and its position among identical lines.
+- **Task retries and a dead-letter list**: five retries with backoff on database errors, then a row in `failed_task`; `manage.py retry_failed_tasks` sends them again.
+- Endpoints: `/api/v1/bank-matches`, `/bank-matches/<id>/confirm`, `/reject`, `/accounts/<id>/suggest-matches`, `/accounts/<id>/bank-transactions/<line>/post`. The bank-line list filters by `state` and shows each line's match.
+
+### Checked
+
+- A test migrates a database from the schema before this milestone, with one matched and one unmatched bank line, to the current one, and back: the match becomes a confirmed match of one line and one entry, and returns to the column.
+- The task tests run through Celery's own task tracer, in process: a database error is attempted six times (the first and five retries) and then recorded; any other error is recorded after one attempt. Retries on a real worker with a broker were not run for this milestone.
+
+Tests: 264, up from 250.
+
+### Deliberately missing after milestone 9
+
+- **No automatic confirmation**, even of exact matches, and no bulk confirm.
+- **The matcher is simple**: exact amount, or a sum of two or three entries from at most twelve candidates. No tolerance for fees, no several-lines-to-one-entry suggestions, no use of the description.
+- **The matcher runs on import**, not when an entry is posted.
+- **Generated ids are weaker than real ones** (see the decision record), and a line with one cannot be recognised as corrected.
+- **A correction never posts anything.** The adjusting entry is a person's work.
+- **The dead-letter list is in the application database.** A failure caused by the database being unreachable cannot be recorded there.
+- **A close does not require the period's bank lines to be reconciled.**
+- **Posting from a bank line needs `post_entries`**; it cannot create a draft for approval.

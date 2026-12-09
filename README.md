@@ -66,7 +66,7 @@ pytest
 `GET /api/v1/schema` is the OpenAPI 3 description, generated from the views; `/api/v1/docs` shows it as a page (log in at `/admin/` first, since nothing is public). The Django admin lists accounts, journal entries with their lines, transfers and bank lines, read-only: every change goes through the API.
 
 ### Background tasks
-One task exists: matching imported bank lines to journal entries. With `CELERY_BROKER_URL` empty it runs inside the web process as soon as the import commits. To run it on a worker, start Redis with `docker compose up -d redis`, set the URL as shown in `.env.example`, and run `celery -A financial_services worker`.
+One task exists: suggesting matches between imported bank lines and journal entries. A task that fails is retried and, if it keeps failing, listed in the admin under failed tasks; `python manage.py retry_failed_tasks` sends those again. With `CELERY_BROKER_URL` empty it runs inside the web process as soon as the import commits. To run it on a worker, start Redis with `docker compose up -d redis`, set the URL as shown in `.env.example`, and run `celery -A financial_services worker`.
 
 ### As a container
 ```
@@ -98,6 +98,7 @@ Any authenticated user may read. Writing needs a Django permission, granted to a
 | `accounts.prepare_entries` | Prepare draft entries, which post nothing |
 | `accounts.approve_entries` | Approve or reject drafts prepared by someone else |
 | `accounts.manage_account_access` | Restrict an account and choose who may post to it |
+| `accounts.reconcile` | Confirm, reject and create matches between bank lines and entries |
 
 A superuser has all of them. `post_entries` posts without an approval; to make approval mandatory, grant `prepare_entries` and `approve_entries` and withhold it.
 
@@ -113,8 +114,13 @@ A trailing slash is optional on every path.
 | GET | `/api/v1/accounts/<id>` | | 200, the account | 404 |
 | PUT | `/api/v1/accounts/<id>` | `name` | 200, the account | 400, 404 |
 | DELETE | `/api/v1/accounts/<id>` | | 204 | 404, 409 |
-| GET | `/api/v1/accounts/<id>/bank-transactions` | optional query `matched=true` or `false` | 200, a page of bank lines | 404 |
-| POST | `/api/v1/accounts/<id>/bank-transactions` | `transactions`: a list of `external_id`, `posted_on`, `amount_minor` (signed), optional `description` | 200, counts of new and duplicate lines | 400, 404, 422 |
+| GET | `/api/v1/accounts/<id>/bank-transactions` | optional query `state` (`unmatched`, `suggested`, `confirmed`) | 200, a page of bank lines | 404 |
+| POST | `/api/v1/accounts/<id>/bank-transactions` | `transactions`: a list of `posted_on`, `amount_minor` (signed), optional `external_id` and `description` | 200, counts of new, corrected and duplicate lines | 400, 404, 422 |
+| POST | `/api/v1/accounts/<id>/bank-transactions/<line>/post` | `account` (the other side), optional `memo`, `entry_date` | 201, the entry and the match | 403, 404, 409 |
+| POST | `/api/v1/accounts/<id>/suggest-matches` | | 200, the number suggested | 404, 422 |
+| GET | `/api/v1/bank-matches`, `/api/v1/bank-matches/<id>` | optional query `account`, `status` | 200 | 404 |
+| POST | `/api/v1/bank-matches` | `account`, `bank_transactions`, `entries` | 201, a confirmed match | 404, 409, 422 |
+| POST | `/api/v1/bank-matches/<id>/confirm`, `/reject` | optional `note` on reject | 200, the match | 404, 409 |
 | GET | `/api/v1/transfers`, `/api/v1/transfers/<id>` | | 200 | 404 |
 | POST | `/api/v1/transfers` | `from_account`, `to_account`, `amount_minor` | 201, the transfer | 400, 404, 409, 422 |
 | GET | `/api/v1/entries` | search filters, below | 200, a page of entries with their lines | 400 |
@@ -221,7 +227,7 @@ curl -X POST http://localhost:8000/api/v1/transfers \
 ```
 The repeat gets the stored response with the header `Idempotent-Replayed: true`. A key belongs to the user who sent it and is remembered for 48 hours. The design is in [docs/adr/0003-the-idempotency-store.md](docs/adr/0003-the-idempotency-store.md).
 
-### Bank feeds
+### Bank feeds and reconciliation
 A bank feed is imported per bank account. The bank's own id for each line is the duplicate check, so sending a file again is safe:
 ```
 curl -X POST http://localhost:8000/api/v1/accounts/1/bank-transactions \
@@ -229,9 +235,18 @@ curl -X POST http://localhost:8000/api/v1/accounts/1/bank-transactions \
      -d '{"transactions": [{"external_id": "b-881", "posted_on": "2026-12-09", "amount_minor": -2500, "description": "Wire out"}]}'
 ```
 ```
-{"received": 1, "imported": 1, "duplicates": 0}
+{"received": 1, "imported": 1, "corrected": 0, "duplicates": 0}
 ```
-After the import commits, a background task matches each new line to a journal entry on that account with the same amount, dated within three days. `GET` on the same path lists the lines; `matched_entry` is the entry a line was matched to, or `null`.
+A line sent again with the same id and different content is a correction by the bank: the stored line is updated and its earlier content kept. A feed with no ids can omit `external_id`; an id is then derived from each line's content.
+
+After the import commits, a background task suggests matches: for each bank line, an entry on that account for the same amount within three days, or two or three entries that add up to it. Nothing is matched until a person with `accounts.reconcile` confirms it:
+```
+curl -H 'Authorization: Token <token>' 'http://localhost:8000/api/v1/bank-matches?account=1&status=suggested'
+curl -X POST -H 'Authorization: Token <token>' http://localhost:8000/api/v1/bank-matches/5/confirm
+```
+`reject` discards a suggestion, or undoes a confirmed match; the same suggestion is not made twice. `POST /api/v1/bank-matches` matches by hand any bank lines and entries whose amounts agree. Each bank line in the list shows its `state` and its `match`.
+
+A bank line with no entry, such as a bank fee, can be turned into one: `POST /api/v1/accounts/1/bank-transactions/7/post` with `{"account": 9}` posts the entry (the bank account on one side, account 9 on the other) and matches the two. The design is in [docs/adr/0006-reconciliation-as-a-workflow.md](docs/adr/0006-reconciliation-as-a-workflow.md).
 
 ### Refusals
 A request that a rule refuses gets a body with a `code` and a `detail`, for example `{"code": "insufficient_funds", "detail": "Account 1 does not hold 99999999."}`:
@@ -248,7 +263,10 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 409 | `entry_already_reversed` | The entry has a reversal already. |
 | 403 | `self_approval`, `self_reversal`, `not_the_preparer` | The request is refused because of who is making it. |
 | 403 | `account_forbidden` | A line names a restricted account the user may not post to. |
-| 404 | `draft_not_found` | The draft does not exist. |
+| 404 | `draft_not_found`, `match_not_found`, `bank_line_not_found` | The draft, match or bank line does not exist. |
+| 409 | `match_conflict` | A bank line or an entry is already in another match. |
+| 409 | `match_already_decided` | The match was already confirmed or rejected. |
+| 422 | `match_does_not_balance` | The bank lines and the entries of a match do not add up to the same amount. |
 | 409 | `draft_already_decided` | The draft was already approved, rejected or withdrawn. |
 | 409 | `period_closed` | The entry is dated inside a closed accounting period. |
 | 409 | `period_already_closed`, `period_not_closed`, `period_overlaps` | The period cannot be closed, reopened or created as asked. |
