@@ -19,6 +19,7 @@ known-first-party = ["accounts", "financial_services"]
 
 [tool.ruff.format]
 quote-style = "single"
+exclude = ["accounts/migrations/0*.py"]  # as makemigrations wrote them
 
 [tool.mypy]
 python_version = "3.12"

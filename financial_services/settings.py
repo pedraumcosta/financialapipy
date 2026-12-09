@@ -65,6 +65,7 @@ INSTALLED_APPS = [
     'accounts',
     'rest_framework',
     'rest_framework.authtoken',
+    'drf_spectacular',
 ]
 
 REST_FRAMEWORK = {
@@ -79,7 +80,22 @@ REST_FRAMEWORK = {
         'rest_framework.permissions.IsAuthenticated',
     ],
     'EXCEPTION_HANDLER': 'accounts.api_errors.exception_handler',
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'TEST_REQUEST_DEFAULT_FORMAT': 'json'
+}
+
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'financialapipy',
+    'DESCRIPTION': 'A double-entry ledger API. Amounts are integers in minor units (cents for USD).',
+    'VERSION': '1.0.0',
+    'SCHEMA_PATH_PREFIX': '/api/v1',
+    'SERVE_INCLUDE_SCHEMA': False,
+    # Like everything else, the description is for users of the API.
+    'SERVE_PERMISSIONS': ['rest_framework.permissions.IsAuthenticated'],
+    'POSTPROCESSING_HOOKS': [
+        'drf_spectacular.hooks.postprocess_schema_enums',
+        'accounts.schema.without_trailing_slashes',
+    ],
 }
 
 MIDDLEWARE = [

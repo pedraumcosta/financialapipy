@@ -50,6 +50,9 @@ jobs:
       - name: Lint
         run: ruff check .
 
+      - name: Format
+        run: ruff format --check .
+
       - name: Types (the service layer)
         run: mypy
 
@@ -68,6 +71,10 @@ jobs:
 
       - name: Models and migrations agree
         run: python manage.py makemigrations --check --dry-run
+
+      # Fails on anything the generator had to guess.
+      - name: The OpenAPI description is complete
+        run: python manage.py spectacular --validate --fail-on-warn --file /tmp/openapi.yml
 
       - name: Tests
         run: pytest

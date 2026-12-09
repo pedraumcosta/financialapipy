@@ -497,3 +497,68 @@ def test_a_request_that_waits_too_long_for_a_lock_is_503_and_changes_nothing(boo
         reverse('transfer-list'), transfer_payload(casper, basil), headers={'Idempotency-Key': 'slow-1'},
     )
     assert retry.status_code == 201
+
+
+# Who posted it
+
+def test_an_entry_records_who_posted_it(api_client, bookkeeper, casper, basil):
+    opened = api_client.post(reverse('account-list'), {'name': 'New', 'balance_minor': 500})
+    moved = api_client.post(reverse('transfer-list'), transfer_payload(casper, basil))
+    posted = api_client.post(reverse('entry-list'), {'memo': 'By hand', 'lines': [
+        {'account': basil.pk, 'debit_minor': 5}, {'account': casper.pk, 'credit_minor': 5},
+    ]})
+    approver = make_user('approver', 'reverse_entries')
+    undone = client_for(approver).post(reverse('entry-reversal', kwargs={'pk': posted.data['id']}))
+
+    assert posted.data['posted_by'] == bookkeeper.pk
+    assert undone.data['posted_by'] == approver.pk
+    assert JournalEntry.objects.get(pk=moved.data['entry']).posted_by == bookkeeper
+    opening = JournalEntry.objects.get(lines__account_id=opened.data['id'])
+    assert opening.posted_by == bookkeeper
+    # The fixtures were opened by code, for no user.
+    assert JournalEntry.objects.filter(lines__account=casper).order_by('pk').first().posted_by is None
+
+
+def test_a_user_who_posted_cannot_be_deleted(api_client, bookkeeper, casper, basil):
+    from django.db.models import ProtectedError
+
+    api_client.post(reverse('transfer-list'), transfer_payload(casper, basil))
+
+    with pytest.raises(ProtectedError):
+        bookkeeper.delete()
+
+
+# The OpenAPI description
+
+def test_openapi_schema_is_generated(api_client, anonymous_client):
+    response = api_client.get(reverse('schema'), {'format': 'json'})
+
+    assert response.status_code == 200
+    schema = response.json()
+    assert schema['openapi'].startswith('3.')
+    assert set(schema['paths']) == {
+        '/api/v1/accounts', '/api/v1/accounts/{id}', '/api/v1/accounts/{id}/bank-transactions',
+        '/api/v1/transfers', '/api/v1/transfers/{id}',
+        '/api/v1/entries', '/api/v1/entries/{id}', '/api/v1/entries/{id}/reversal',
+        '/api/v1/trial-balance',
+    }
+    post_entry = schema['paths']['/api/v1/entries']['post']
+    assert 'Idempotency-Key' in [parameter['name'] for parameter in post_entry['parameters']]
+    assert set(post_entry['responses']) == {'201', '404', '409', '422'}
+    search = {parameter['name'] for parameter in schema['paths']['/api/v1/entries']['get']['parameters']}
+    assert {'q', 'account', 'amount_min', 'amount_max', 'date_from', 'date_to', 'cursor'} <= search
+    # No update or delete of an entry exists to describe.
+    assert set(schema['paths']['/api/v1/entries/{id}']) == {'get'}
+
+    assert anonymous_client.get(reverse('schema')).status_code == 401
+
+
+def test_the_admin_shows_the_journal_and_cannot_change_it(casper, basil, client, django_user_model):
+    entry = transfer(casper.pk, basil.pk, 100).entry
+    client.force_login(django_user_model.objects.create_superuser('root'))
+
+    assert client.get('/admin/accounts/journalentry/').status_code == 200
+    assert client.get(f'/admin/accounts/journalentry/{entry.pk}/change/').status_code == 200
+    assert client.post(f'/admin/accounts/journalentry/{entry.pk}/delete/', {'post': 'yes'}).status_code == 403
+    assert client.get('/admin/accounts/journalentry/add/').status_code == 403
+    assert JournalEntry.objects.filter(pk=entry.pk).exists()

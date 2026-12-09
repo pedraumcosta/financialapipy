@@ -99,9 +99,10 @@ class JournalEntrySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = JournalEntry
-        fields = ('id', 'entry_date', 'memo', 'posted_at', 'reverses', 'reversed_by', 'lines')
+        fields = ('id', 'entry_date', 'memo', 'posted_at', 'posted_by', 'reverses', 'reversed_by', 'lines')
+        read_only_fields = fields
 
-    def get_reversed_by(self, entry):
+    def get_reversed_by(self, entry) -> int | None:
         # The reverse side of a one-to-one raises when there is no row.
         reversal = getattr(entry, 'reversed_by', None)
         return reversal.pk if reversal else None
@@ -141,3 +142,15 @@ class EntrySearchSerializer(serializers.Serializer):
         if 'date_from' in filters and 'date_to' in filters and filters['date_from'] > filters['date_to']:
             raise serializers.ValidationError({'date_to': 'date_to is before date_from.'})
         return filters
+
+
+class BankImportResultSerializer(serializers.Serializer):
+    received = serializers.IntegerField()
+    imported = serializers.IntegerField()
+    duplicates = serializers.IntegerField()
+
+
+class ErrorSerializer(serializers.Serializer):
+    """A request that a business rule refused."""
+    code = serializers.CharField()
+    detail = serializers.CharField()

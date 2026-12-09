@@ -85,6 +85,12 @@ class JournalEntry(models.Model):
     )
     # The transaction that posted the entry. A trigger lets lines be inserted
     # only by that transaction, which closes the entry when it commits.
+    # Who posted it. NULL on entries made by a migration or by code that
+    # runs for no user. PROTECT, not SET_NULL: clearing it would be an UPDATE
+    # of a posted entry, which the journal refuses.
+    posted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name='+',
+    )
     posted_txid = models.BigIntegerField(
         db_default=Func(function='txid_current', output_field=models.BigIntegerField()),
         editable=False,

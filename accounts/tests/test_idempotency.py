@@ -114,8 +114,8 @@ def test_a_request_that_crashes_stores_neither_the_work_nor_the_key(bookkeeper, 
     client = APIClient(raise_request_exception=False)
     client.force_authenticate(bookkeeper)
 
-    def crash_after_the_transfer(*args):
-        real_transfer(*args)
+    def crash_after_the_transfer(*args, **kwargs):
+        real_transfer(*args, **kwargs)
         raise RuntimeError('the process died')
 
     real_transfer = views.transfer
@@ -197,8 +197,8 @@ def test_a_second_request_while_the_first_is_in_flight_is_409(bookkeeper, casper
     finish = threading.Event()
     real_transfer = views.transfer
 
-    def transfer_and_wait(*args):
-        record = real_transfer(*args)
+    def transfer_and_wait(*args, **kwargs):
+        record = real_transfer(*args, **kwargs)
         in_flight.set()
         finish.wait(TIMEOUT)
         return record

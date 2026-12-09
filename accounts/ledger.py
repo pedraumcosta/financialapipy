@@ -80,7 +80,7 @@ def lock_accounts(account_ids):
     return accounts
 
 
-def post_entry(lines, memo, entry_date=None, reverses=None):
+def post_entry(lines, memo, entry_date=None, reverses=None, posted_by=None):
     """
     Post one balanced entry and return it. Either the entry, all its lines
     and every balance change are committed, or nothing is.
@@ -88,10 +88,10 @@ def post_entry(lines, memo, entry_date=None, reverses=None):
     lines = checked(lines)
     with transaction.atomic():
         accounts = lock_accounts(line.account_id for line in lines)
-        return post_to_locked_accounts(accounts, lines, memo, entry_date, reverses)
+        return post_to_locked_accounts(accounts, lines, memo, entry_date, reverses, posted_by)
 
 
-def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=None):
+def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=None, posted_by=None):
     """
     The body of post_entry, for a caller that has already locked `accounts`
     (with lock_accounts, in this transaction) to check a rule of its own.
@@ -125,6 +125,7 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
         entry_date=entry_date or timezone.localdate(),
         memo=memo,
         reverses=reverses,
+        posted_by=posted_by,
     )
     JournalLine.objects.bulk_create(
         JournalLine(
@@ -139,7 +140,7 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
     return entry
 
 
-def reverse_entry(entry_id, memo=None):
+def reverse_entry(entry_id, memo=None, posted_by=None):
     """
     Post the entry that undoes `entry_id`: the same lines with debits and
     credits swapped, linked to the original. An entry is reversed at most once.
@@ -157,7 +158,9 @@ def reverse_entry(entry_id, memo=None):
             Line(line.account_id, line.credit_minor, line.debit_minor)
             for line in entry.lines.order_by('pk')
         ]
-        return post_entry(lines, memo or f'Reversal of entry {entry.pk}: {entry.memo}', reverses=entry)
+        return post_entry(
+            lines, memo or f'Reversal of entry {entry.pk}: {entry.memo}', reverses=entry, posted_by=posted_by,
+        )
 
 
 def with_line_totals(accounts, as_of=None):

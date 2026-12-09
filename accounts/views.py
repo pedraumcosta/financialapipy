@@ -1,3 +1,4 @@
+from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
@@ -11,11 +12,13 @@ from accounts.search import search_entries
 from accounts.serializers import (
     AccountSerializer,
     AccountUpdateSerializer,
+    BankImportResultSerializer,
     BankImportSerializer,
     BankTransactionQuerySerializer,
     BankTransactionSerializer,
     EntryRequestSerializer,
     EntrySearchSerializer,
+    ErrorSerializer,
     JournalEntrySerializer,
     ReversalRequestSerializer,
     TransferRequestSerializer,
@@ -24,6 +27,16 @@ from accounts.serializers import (
     TrialBalanceSerializer,
 )
 from accounts.usecases import AccountNotFound, EntryNotFound, delete_account, open_account, transfer
+
+
+# What the generated OpenAPI description says beyond what DRF can infer.
+IDEMPOTENCY_KEY = OpenApiParameter(
+    'Idempotency-Key', str, OpenApiParameter.HEADER, required=False,
+    description='Names this request. Repeating it with the same key takes effect once; '
+                'the repeat gets the stored response with Idempotent-Replayed: true.',
+)
+ID = OpenApiParameter('id', int, OpenApiParameter.PATH)
+REFUSED = {404: ErrorSerializer, 409: ErrorSerializer, 422: ErrorSerializer}
 
 
 class IntegerIds:
@@ -37,6 +50,23 @@ def validated(serializer_class, data):
     return serializer.validated_data
 
 
+@extend_schema_view(
+    list=extend_schema(summary='List accounts, oldest first'),
+    create=extend_schema(
+        summary='Open an account', parameters=[IDEMPOTENCY_KEY],
+        description='An opening balance is posted as a journal entry against OPENING-<currency>.',
+        responses={201: AccountSerializer, **REFUSED},
+    ),
+    retrieve=extend_schema(summary='Read an account', parameters=[ID], responses={200: AccountSerializer, 404: ErrorSerializer}),
+    update=extend_schema(
+        summary='Rename an account', parameters=[ID], request=AccountUpdateSerializer,
+        responses={200: AccountUpdateSerializer, 404: ErrorSerializer},
+    ),
+    destroy=extend_schema(
+        summary='Delete an account that is empty and has no history', parameters=[ID],
+        responses={204: None, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+)
 class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
     """
     The chart of accounts. Every write goes through a use case: the viewset
@@ -60,7 +90,7 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
 
     @idempotent
     def create(self, request):
-        account = open_account(**validated(AccountSerializer, request.data))
+        account = open_account(**validated(AccountSerializer, request.data), posted_by=request.user)
         return Response(AccountSerializer(account).data, status=status.HTTP_201_CREATED)
 
     def retrieve(self, request, pk):
@@ -76,6 +106,16 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
         delete_account(pk)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
+    @extend_schema(
+        methods=['get'], summary='List the bank lines of an account, newest first',
+        parameters=[ID, BankTransactionQuerySerializer],
+        responses={200: BankTransactionSerializer(many=True), 404: ErrorSerializer},
+    )
+    @extend_schema(
+        methods=['post'], summary='Import a bank feed; lines already stored are skipped',
+        parameters=[ID], request=BankImportSerializer,
+        responses={200: BankImportResultSerializer, 404: ErrorSerializer, 422: ErrorSerializer},
+    )
     @action(detail=True, methods=['get', 'post'], url_path='bank-transactions')
     def bank_transactions(self, request, pk):
         if request.method == 'POST':
@@ -98,6 +138,14 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
         return paginator.get_paginated_response(BankTransactionSerializer(page, many=True).data)
 
 
+@extend_schema_view(
+    list=extend_schema(summary='List transfers, newest first'),
+    retrieve=extend_schema(summary='Read a transfer', parameters=[ID]),
+    create=extend_schema(
+        summary='Move money between two asset accounts', parameters=[IDEMPOTENCY_KEY],
+        request=TransferRequestSerializer, responses={201: TransferSerializer, **REFUSED},
+    ),
+)
 class TransferViewSet(IntegerIds, mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
     queryset = Transfer.objects.all()
     serializer_class = TransferSerializer
@@ -107,10 +155,29 @@ class TransferViewSet(IntegerIds, mixins.ListModelMixin, mixins.RetrieveModelMix
     @idempotent
     def create(self, request):
         data = validated(TransferRequestSerializer, request.data)
-        record = transfer(data['from_account'], data['to_account'], data['amount_minor'])
+        record = transfer(data['from_account'], data['to_account'], data['amount_minor'], posted_by=request.user)
         return Response(TransferSerializer(record).data, status=status.HTTP_201_CREATED)
 
 
+@extend_schema_view(
+    list=extend_schema(
+        summary='List and search journal entries, newest first', parameters=[EntrySearchSerializer],
+        responses={200: JournalEntrySerializer(many=True)},
+    ),
+    retrieve=extend_schema(
+        summary='Read an entry with its lines', parameters=[ID],
+        responses={200: JournalEntrySerializer, 404: ErrorSerializer},
+    ),
+    create=extend_schema(
+        summary='Post a balanced entry', parameters=[IDEMPOTENCY_KEY],
+        request=EntryRequestSerializer, responses={201: JournalEntrySerializer, **REFUSED},
+    ),
+    reversal=extend_schema(
+        summary='Post the entry that undoes this one', parameters=[ID, IDEMPOTENCY_KEY],
+        request=ReversalRequestSerializer,
+        responses={201: JournalEntrySerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+)
 class EntryViewSet(IntegerIds, viewsets.GenericViewSet):
     """
     The journal. GET lists and searches it; POST posts a balanced entry;
@@ -147,6 +214,7 @@ class EntryViewSet(IntegerIds, viewsets.GenericViewSet):
             [(line['account'], line['debit_minor'], line['credit_minor']) for line in data['lines']],
             memo=data['memo'],
             entry_date=data.get('entry_date'),
+            posted_by=request.user,
         )
         return Response(JournalEntrySerializer(self.get_entry(entry.pk)).data, status=status.HTTP_201_CREATED)
 
@@ -154,10 +222,14 @@ class EntryViewSet(IntegerIds, viewsets.GenericViewSet):
     @idempotent
     def reversal(self, request, pk):
         data = validated(ReversalRequestSerializer, request.data)
-        reversal = ledger.reverse_entry(pk, memo=data.get('memo'))
+        reversal = ledger.reverse_entry(pk, memo=data.get('memo'), posted_by=request.user)
         return Response(JournalEntrySerializer(self.get_entry(reversal.pk)).data, status=status.HTTP_201_CREATED)
 
 
+@extend_schema(
+    summary='Total debits and credits per account', parameters=[TrialBalanceQuerySerializer],
+    responses={200: TrialBalanceSerializer},
+)
 @api_view(['GET'])
 def get_trial_balance(request):
     query = validated(TrialBalanceQuerySerializer, request.query_params)
