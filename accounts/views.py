@@ -1,11 +1,15 @@
+from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import mixins, status, viewsets
+from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action, api_view
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts import access, approvals, bank, fx, ledger, periods, rates, receivables
+from accounts.authentication import expires_at
 from accounts.errors import (
     DraftNotFound,
     EntityNotFound,
@@ -85,6 +89,7 @@ from accounts.serializers import (
     PostFromBankLineSerializer,
     RevaluationSerializer,
     ReversalRequestSerializer,
+    RotatedTokenSerializer,
     SuggestedSerializer,
     TransferRequestSerializer,
     TransferSerializer,
@@ -171,7 +176,7 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
             raise AccountNotFound(self.kwargs['pk'])
 
     def list(self, request):
-        page = self.paginate_queryset(self.get_queryset())
+        page = self.paginate_queryset(self.get_queryset()) or []
         # One query for the balances that are not kept on the row, not one per account.
         derived = ledger.balances_of([account for account in page if account.balance_derived])
         for account in page:
@@ -306,7 +311,7 @@ class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
         elif state:
             lines = lines.filter(match_status=state)
         paginator = NewestFirst()
-        page = paginator.paginate_queryset(lines, request, view=self)
+        page: list = paginator.paginate_queryset(lines, request, view=self) or []
         return paginator.get_paginated_response(BankTransactionSerializer(page, many=True).data)
 
 
@@ -910,6 +915,22 @@ class ExchangeView(APIView):
         )
         entry = JournalEntry.objects.select_related('reversed_by').prefetch_related('lines').get(pk=entry.pk)
         return Response(JournalEntrySerializer(entry).data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema(
+    summary='Swap the token this request was made with for a new one; the old one stops working',
+    request=None,
+    responses={200: RotatedTokenSerializer},
+)
+class RotateTokenView(APIView):
+    def post(self, request):
+        if not isinstance(request.auth, Token):
+            # A browser session has no token to rotate.
+            raise PermissionDenied('This request was not made with a token.')
+        with transaction.atomic():
+            request.auth.delete()
+            token = Token.objects.create(user=request.user)
+        return Response({'token': token.key, 'expires_at': expires_at(token)})
 
 
 @extend_schema(

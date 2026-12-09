@@ -47,7 +47,7 @@ class AccountSerializer(serializers.ModelSerializer):
         )
         read_only_fields = ('counterparty', 'restricted', 'closed_at')
         # The code is unique within an entity; the use case reports a clash.
-        validators = []
+        validators: list = []
 
     def to_representation(self, account):
         data = super().to_representation(account)
@@ -145,7 +145,7 @@ class BankLineSerializer(serializers.ModelSerializer):
 
 
 class BankImportSerializer(serializers.Serializer):
-    transactions = BankLineSerializer(many=True, allow_empty=False, max_length=5000)
+    transactions = BankLineSerializer(many=True, allow_empty=False, max_length=5000)  # type: ignore[call-arg]  # DRF passes it to the list serializer
 
 
 class BankTransactionSerializer(serializers.ModelSerializer):
@@ -224,7 +224,7 @@ class EntryLineRequestSerializer(serializers.Serializer):
 class EntryRequestSerializer(serializers.Serializer):
     memo = serializers.CharField(max_length=2000)
     entry_date = serializers.DateField(required=False)
-    lines = EntryLineRequestSerializer(many=True, allow_empty=False, max_length=1000)
+    lines = EntryLineRequestSerializer(many=True, allow_empty=False, max_length=1000)  # type: ignore[call-arg]  # DRF passes it to the list serializer
 
 
 class ReversalRequestSerializer(serializers.Serializer):
@@ -430,7 +430,7 @@ class InvoiceRequestSerializer(serializers.Serializer):
     reference = serializers.CharField(max_length=64, required=False, allow_blank=True, default='')
     issued_on = serializers.DateField(required=False)
     due_on = serializers.DateField(required=False)
-    lines = InvoiceLineSerializer(many=True, allow_empty=False, max_length=500)
+    lines = InvoiceLineSerializer(many=True, allow_empty=False, max_length=500)  # type: ignore[call-arg]  # DRF passes it to the list serializer
 
 
 class InvoiceQuerySerializer(serializers.Serializer):
@@ -479,7 +479,7 @@ class PaymentRequestSerializer(serializers.Serializer):
     bank_account = serializers.IntegerField()
     amount_minor = serializers.IntegerField()
     paid_on = serializers.DateField(required=False)
-    applications = PaymentApplicationSerializer(many=True, allow_empty=False, max_length=500)
+    applications = PaymentApplicationSerializer(many=True, allow_empty=False, max_length=500)  # type: ignore[call-arg]  # DRF passes it to the list serializer
 
 
 class AgingQuerySerializer(serializers.Serializer):
@@ -506,7 +506,7 @@ class AgingSerializer(serializers.Serializer):
 
 
 class EntitySerializer(serializers.ModelSerializer):
-    parent = serializers.IntegerField(source='parent_id', required=False, allow_null=True)
+    parent = serializers.IntegerField(source='parent_id', required=False, allow_null=True)  # type: ignore[assignment]
 
     class Meta:
         model = Entity
@@ -526,7 +526,7 @@ class ExchangeRateSerializer(serializers.ModelSerializer):
         model = ExchangeRate
         fields = ('id', 'from_currency', 'to_currency', 'as_of', 'rate')
         # The same pair and date replaces the rate; the view does that.
-        validators = []
+        validators: list = []
 
     def validate(self, data):
         if data['from_currency'] == data['to_currency']:
@@ -588,3 +588,8 @@ class ConsolidationSerializer(serializers.Serializer):
     translation_adjustment = DebitCreditSerializer()
     totals = DebitCreditSerializer()
     by_type = serializers.DictField(child=serializers.IntegerField())
+
+
+class RotatedTokenSerializer(serializers.Serializer):
+    token = serializers.CharField()
+    expires_at = serializers.DateTimeField()

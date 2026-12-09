@@ -13,6 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
 
 from accounts import errors
+from accounts.observability import LOCK_TIMEOUTS, REFUSALS
 
 ERROR_STATUS = {
     errors.AccountNotFound: status.HTTP_404_NOT_FOUND,
@@ -74,6 +75,7 @@ RETRY_AFTER_SECONDS = 1
 
 
 def error_response(error):
+    REFUSALS.labels(error.code).inc()
     body = {'code': error.code, 'detail': str(error)}
     response = Response(body, status=ERROR_STATUS[type(error)])
     if isinstance(error, errors.Busy):
@@ -93,6 +95,7 @@ def exception_handler(exception, context):
     if isinstance(exception, errors.DomainError):
         return error_response(exception)
     if is_lock_timeout(exception):
+        LOCK_TIMEOUTS.inc()
         # Nothing was written: the transaction the statement was in is gone.
         # The client may send the same request again.
         return error_response(errors.Busy('Another request is using the same account. Try again.'))

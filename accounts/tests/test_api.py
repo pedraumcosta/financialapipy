@@ -607,6 +607,7 @@ def test_openapi_schema_is_generated(api_client, anonymous_client):
         '/api/v1/exchanges',
         '/api/v1/entities/{id}/revalue',
         '/api/v1/entities/{id}/consolidation',
+        '/api/v1/token/rotate',
     }
     post_entry = schema['paths']['/api/v1/entries']['post']
     assert 'Idempotency-Key' in [parameter['name'] for parameter in post_entry['parameters']]
