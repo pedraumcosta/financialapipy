@@ -59,6 +59,7 @@ ruff format --check .
 mypy
 python manage.py spectacular --validate --fail-on-warn --file /tmp/openapi.yml
 python manage.py makemigrations --check --dry-run
+python manage.py check_migrations
 pytest
 ```
 
@@ -72,7 +73,7 @@ One task exists: suggesting matches between imported bank lines and journal entr
 ```
 SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')" docker compose --profile app up --build
 ```
-This builds the image, runs the migrations once, and starts the web process (gunicorn, as a non-root user) and a Celery worker next to PostgreSQL and Redis. `GET /healthz` answers 200 when the process can reach its database.
+This builds the image, runs the migrations once as the owner of the tables, and starts the web process (gunicorn, as a non-root user) and a Celery worker next to PostgreSQL and Redis. Web and worker connect to the database as a second role, set up by `python manage.py setup_app_role`, that can read and write rows and cannot truncate a table, change one, or drop a trigger. `GET /healthz` answers 200 when the process can reach its database.
 
 With `DEBUG` off the application expects a TLS-terminating proxy in front of it: it redirects plain HTTP to HTTPS, sends HSTS and marks its cookies secure. Without a proxy, every path except `/healthz` answers with a redirect. To try the API directly, send the header the proxy would: `-H 'X-Forwarded-Proto: https'`.
 
@@ -111,9 +112,9 @@ A trailing slash is optional on every path.
 | Method | Path | Body or query | Success | Refused with |
 |---|---|---|---|---|
 | GET | `/api/v1/accounts` | | 200, a page of accounts | |
-| POST | `/api/v1/accounts` | `name`; optional `balance_minor` (opening balance, default 0), `currency` (default `USD`), `type` (default `asset`), `code` (unique in its entity) and `entity` (default: the main one) | 201, the account | 400, 404, 409 |
+| POST | `/api/v1/accounts` | `name`; optional `balance_minor` (opening balance, default 0), `currency` (default `USD`), `type` (default `asset`), `code` (unique in its entity), `entity` (default: the main one), `overdraft_limit_minor` (default 0) and `balance_derived` | 201, the account | 400, 404, 409 |
 | GET | `/api/v1/accounts/<id>` | | 200, the account | 404 |
-| PUT | `/api/v1/accounts/<id>` | `name` | 200, the account | 400, 404 |
+| PUT | `/api/v1/accounts/<id>` | `name`, optional `overdraft_limit_minor` | 200, the account | 400, 404, 409 |
 | DELETE | `/api/v1/accounts/<id>` | | 204 | 404, 409 |
 | GET | `/api/v1/accounts/<id>/bank-transactions` | optional query `state` (`unmatched`, `suggested`, `confirmed`) | 200, a page of bank lines | 404 |
 | POST | `/api/v1/accounts/<id>/bank-transactions` | `transactions`: a list of `posted_on`, `amount_minor` (signed), optional `external_id` and `description` | 200, counts of new, corrected and duplicate lines | 400, 404, 422 |
@@ -168,7 +169,7 @@ Follow `next` until it is `null`. `page_size` sets the size of a page (default 5
 ```
 {"id": 1, "entity": 1, "code": null, "name": "Casper", "type": "asset", "balance_minor": 100000, "currency": "USD", "counterparty": null, "restricted": false, "closed_at": null, "created_at": "2026-12-05T00:13:02.525337Z", "updated_at": "2026-12-05T00:13:02.525347Z"}
 ```
-The balance of an account is the sum of its lines in the journal, and it changes only when an entry is posted. An opening balance is itself an entry, against the equity account `OPENING-<currency>`, which the API creates when it is first needed. `type` is one of `asset`, `liability`, `equity`, `revenue` and `expense`. `PUT` changes the name and ignores every other field. `DELETE` is refused with 409 while the account holds money (`account_not_empty`) or appears in the journal (`account_has_history`).
+The balance of an account is the sum of its lines in the journal, and it changes only when an entry is posted. An opening balance is itself an entry, against the equity account `OPENING-<currency>`, which the API creates when it is first needed. `type` is one of `asset`, `liability`, `equity`, `revenue` and `expense`. `PUT` changes the name and, if given, the overdraft limit: how far below zero the account may go (409 `overdraft_in_use` if it is already further). An account opened with `balance_derived` keeps no balance on its row: `balance_minor` is worked out from its lines when read, and postings to it never wait for each other; it is for busy revenue, expense and equity accounts, and cannot be refused an overdraft. `DELETE` is refused with 409 while the account holds money (`account_not_empty`) or appears in the journal (`account_has_history`).
 
 ### Transfers and entries
 A transfer moves `amount_minor` from one asset account to another, as one journal entry: a debit to the destination and a credit to the source. `entry` in the response is the id of that entry:
@@ -272,8 +273,10 @@ An account whose balance is zero can be closed with `POST /api/v1/accounts/<id>/
 | `account` | with a line on this account |
 | `amount_min`, `amount_max` | with a line for an amount in this range, in minor units |
 | `date_from`, `date_to` | dated in this range, inclusive |
+| `account_name` | with a line on an account whose name or code contains this text |
+| `bank_description` | matched to a bank line whose description contains this text |
 
-`account` and the amount range apply to the same line: `account=7&amount_min=90000` means "a line on account 7 for at least 900.00". An entry is returned once however many of its lines match.
+`account`, `account_name` and the amount range apply to the same line: `account=7&amount_min=90000` means "a line on account 7 for at least 900.00". An entry is returned once however many of its lines match.
 ```
 curl -H 'Authorization: Token <token>' 'http://localhost:8000/api/v1/entries?q=rent&date_from=2026-12-01&amount_min=50000'
 ```
@@ -319,10 +322,12 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 403 | | The user lacks the permission. |
 | 404 | `account_not_found`, `entry_not_found`, `period_not_found`, `entity_not_found` | An account, entry, period or entity in the URL or the body does not exist. |
 | 409 | `account_code_taken` | The entity already has an account with that code. |
+| 409 | `overdraft_in_use` | The overdraft limit cannot go below what the account is already overdrawn by. |
+| 422 | `invalid_account` | An asset or liability account was asked to keep no balance on its row. |
 | 422 | `different_entities`, `same_entity` | A transfer was asked across entities, or an intercompany transfer within one. |
 | 422 | `rate_not_found` | An amount had to be converted and no exchange rate is stored for the date. |
 | 422 | `invalid_exchange` | An exchange between accounts in one currency, or of two entities, or of nothing. |
-| 409 | `insufficient_funds` | The entry would take an account below zero. |
+| 409 | `insufficient_funds` | The entry would take an account below zero, or below its overdraft limit. |
 | 409 | `account_not_empty`, `account_has_history` | The account cannot be deleted in its current state. |
 | 409 | `entry_already_reversed` | The entry has a reversal already. |
 | 403 | `self_approval`, `self_reversal`, `not_the_preparer` | The request is refused because of who is making it. |
