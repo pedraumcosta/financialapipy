@@ -8,7 +8,7 @@ Questions to this works should be sent to `pcosta@gmail.com`.
 
 This repository is a prototype written in 2021 on Django 1.11 and MySQL. That version is kept at the tag `v2021-prototype`. It is being rebuilt in December 2026, one milestone at a time. [docs/MODERNIZATION.md](docs/MODERNIZATION.md) lists what was wrong with the 2021 code, what replaced it, what was measured and what is still missing.
 
-Milestone 1 is done. The code runs on Python 3.12, Django 5.2 LTS and PostgreSQL 16, money is stored as integer minor units, and a transfer is atomic, safe under concurrency and recorded. There is still no authentication, no ledger and no idempotency, so this is not ready to deploy.
+Milestones 1 and 2 are done. The code runs on Python 3.12, Django 5.2 LTS and PostgreSQL 16, money is stored as integer minor units, and a transfer is atomic, safe under concurrency and recorded. Since milestone 2 every balance is the sum of the lines of a double-entry journal that the database keeps balanced and append-only. There is still no authentication and no idempotency, so this is not ready to deploy.
 
 # Build and Development
 
@@ -68,27 +68,28 @@ Every amount is an integer in the minor unit of its currency (cents for USD), in
 | Method | Path | Body | Success | Refused with |
 |---|---|---|---|---|
 | GET | `/api/v1/accounts/` | | 200, list of accounts | |
-| POST | `/api/v1/accounts/` | `name`; optional `balance_minor` (opening balance, default 0) and `currency` (default `USD`) | 201, the account | 400 |
+| POST | `/api/v1/accounts/` | `name`; optional `balance_minor` (opening balance, default 0), `currency` (default `USD`), `type` (default `asset`) and `code` (unique) | 201, the account | 400 |
 | GET | `/api/v1/accounts/<id>` | | 200, the account | 404 |
 | PUT | `/api/v1/accounts/<id>` | `name` | 200, the account | 400, 404 |
 | DELETE | `/api/v1/accounts/<id>` | | 204 | 404, 409 |
 | POST | `/api/v1/transfers` | `from_account`, `to_account`, `amount_minor` | 201, the transfer | 400, 404, 409, 422 |
+| GET | `/api/v1/trial-balance` | optional query `as_of=YYYY-MM-DD` | 200, debits and credits per account | 400 |
 
 An account looks like this:
 ```
-{"id": 1, "name": "Casper", "balance_minor": 100000, "currency": "USD", "created_at": "2026-12-05T00:13:02.525337Z", "updated_at": "2026-12-05T00:13:02.525347Z"}
+{"id": 1, "code": null, "name": "Casper", "type": "asset", "balance_minor": 100000, "currency": "USD", "created_at": "2026-12-05T00:13:02.525337Z", "updated_at": "2026-12-05T00:13:02.525347Z"}
 ```
 
-The balance of an account changes only through a transfer. `PUT` changes the name and ignores `balance_minor` and `currency`. `DELETE` is refused with 409 while the account holds money (`account_not_empty`) or appears in a transfer (`account_has_transfers`).
+The balance of an account is the sum of its lines in the journal, and it changes only when an entry is posted. An opening balance is itself an entry, against the equity account `OPENING-<currency>`, which the API creates when it is first needed. `type` is one of `asset`, `liability`, `equity`, `revenue` and `expense`. `PUT` changes the name and ignores every other field. `DELETE` is refused with 409 while the account holds money (`account_not_empty`) or appears in the journal (`account_has_history`).
 
-A transfer moves `amount_minor` from one account to another:
+A transfer moves `amount_minor` from one asset account to another, as one journal entry: a debit to the destination and a credit to the source. `entry` in the response is the id of that entry:
 ```
 curl -X POST http://localhost:8000/api/v1/transfers \
      -H 'Content-Type: application/json' \
      -d '{"from_account": 1, "to_account": 2, "amount_minor": 2500}'
 ```
 ```
-{"id": 1, "from_account": 1, "to_account": 2, "amount_minor": 2500, "currency": "USD", "created_at": "2026-12-05T00:13:02.564016Z"}
+{"id": 1, "from_account": 1, "to_account": 2, "amount_minor": 2500, "currency": "USD", "entry": 3, "created_at": "2026-12-05T00:13:02.564016Z"}
 ```
 
 A request that a rule refuses gets a body with a `code` and a `detail`, for example `{"code": "insufficient_funds", "detail": "Account 1 does not hold 99999999."}`:
@@ -98,16 +99,27 @@ A request that a rule refuses gets a body with a `code` and a `detail`, for exam
 | 400 | | The body could not be read as a request. The response lists the fields at fault. |
 | 404 | `account_not_found` | An account in the URL or the body does not exist. |
 | 409 | `insufficient_funds` | The source account holds less than `amount_minor`. |
-| 409 | `account_not_empty`, `account_has_transfers` | The account cannot be deleted in its current state. |
+| 409 | `account_not_empty`, `account_has_history` | The account cannot be deleted in its current state. |
 | 422 | `invalid_amount` | `amount_minor` is not a positive integer. |
 | 422 | `same_account` | `from_account` and `to_account` are the same account. |
 | 422 | `currency_mismatch` | The two accounts are in different currencies. |
+| 422 | `not_an_asset_account` | A transfer names an account that is not an asset account. |
 
 The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 
+The trial balance lists, for every account, the total of its debit lines and of its credit lines, with a total per currency. `balanced` is true when debits equal credits in every currency, which the database guarantees for anything posted through it:
+```
+{"as_of": null, "balanced": true,
+ "totals": [{"currency": "USD", "debit_minor": 102500, "credit_minor": 102500}],
+ "accounts": [{"id": 1, "code": null, "name": "Casper", "type": "asset", "currency": "USD", "debit_minor": 100000, "credit_minor": 2500}, ...]}
+```
+
+`python manage.py verify_ledger` checks that every stored balance equals the sum of its lines.
+
 ### Current version issues and limitations
 - No API authentication: anyone who can reach the API can open an account with any balance and move money.
-- The opening balance of an account is created from nothing. There is no ledger yet.
+- No accounting periods: an entry can be posted with any date, and nothing is ever closed.
+- A journal entry can be reversed in code, but no endpoint posts a general entry or a reversal yet.
 - A transfer request that is sent twice is executed twice.
 - The API uses the database PK as the account identifier.
 
