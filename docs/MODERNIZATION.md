@@ -13,6 +13,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 9. [Milestone 5: delivery](#9-milestone-5-delivery)
 10. [Closing pass](#10-closing-pass)
 11. [Milestone 7: periods and the close](#11-milestone-7-periods-and-the-close)
+12. [Milestone 8: approvals](#12-milestone-8-approvals)
 
 ## 1. Defects in the 2021 code
 
@@ -514,3 +515,34 @@ Tests: 231, up from 215.
 - **Dates outside every period are open.** A production system would refuse them.
 - **A close only locks.** It does not require the bank lines to be matched or anything to be reviewed.
 - **No soft close**: a state where only some users may still post.
+
+## 12. Milestone 8: approvals
+
+Branch `modernize/m8-approvals`. The decisions are in [adr/0005-approvals-and-separation-of-duties.md](adr/0005-approvals-and-separation-of-duties.md).
+
+### What changed
+
+- **Draft entries** (`draft_entry`, `draft_line`), outside the journal. A draft moves nothing and appears in no balance or report.
+- **The approval is the posting event.** Approving a draft posts the journal entry in the same transaction. The ledger's checks run then, against the accounts as they are then. A draft that cannot be posted stays pending.
+- **A draft whose period closed while it waited** is refused with `period_closed`; the approver can give another date.
+- **Nobody approves their own draft**, in the service and in a `CHECK` constraint.
+- **Nobody reverses an entry they posted or prepared**, whatever permissions they hold. This closes the gap section 8 named: "no rule that the user who posts an entry cannot be the one who reverses it".
+- **Per-account posting rights.** An account can be restricted to a list of users. The check is in the ledger, so it covers every way of posting. This closes "permissions are global" for posting.
+- `journal_entry.prepared_by` records the preparer next to `posted_by`, the approver.
+- Three permissions: `prepare_entries`, `approve_entries`, `manage_account_access`. `post_entries` still posts directly; withhold it to make approval mandatory.
+- Endpoints: `/api/v1/drafts`, `/drafts/<id>/approve`, `/reject`, `/withdraw`, and `/accounts/<id>/access`.
+
+### Measured
+
+- Eight approvers approving one draft at the same moment: one entry posted, seven told `draft_already_decided`.
+- A draft for all of an account's balance, prepared before a one-cent transfer out of that account: the approval is refused with `insufficient_funds` and the draft stays pending.
+
+Tests: 250, up from 231.
+
+### Deliberately missing after milestone 8
+
+- **One approver, one step.** No chains, no thresholds by amount, no delegation.
+- **A draft cannot be edited**, only withdrawn and prepared again.
+- **Reading is not restricted.** A restricted account and its lines are visible to every authenticated user.
+- **Nothing reviews how permissions are granted.** A user with `post_entries` bypasses approval by design.
+- **No notification** to approvers that something is waiting.
