@@ -24,22 +24,10 @@ exclude = ["accounts/migrations/0*.py"]  # as makemigrations wrote them
 [tool.mypy]
 python_version = "3.12"
 plugins = ["mypy_django_plugin.main", "mypy_drf_plugin.main"]
-# The service layer: the modules where a wrong type moves money.
-files = [
-    "accounts/errors.py",
-    "accounts/ledger.py",
-    "accounts/locks.py",
-    "accounts/usecases.py",
-    "accounts/bank.py",
-    "accounts/search.py",
-    "accounts/idempotency.py",
-    "accounts/periods.py",
-    "accounts/approvals.py",
-    "accounts/access.py",
-    "accounts/receivables.py",
-    "accounts/rates.py",
-    "accounts/fx.py",
-]
+# Everything the application runs. Tests are not checked, and migrations
+# are generated.
+files = ["accounts", "financial_services"]
+exclude = ['/tests/', '/migrations/']
 check_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true

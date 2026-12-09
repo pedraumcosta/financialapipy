@@ -71,13 +71,18 @@ REST_FRAMEWORK = {
     # A token for programs, the session for the browsable API. The token
     # class is first, so a request with no credentials gets 401, not 403.
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.TokenAuthentication',
+        'accounts.authentication.ExpiringTokenAuthentication',
         'rest_framework.authentication.SessionAuthentication',
     ],
     # Nothing is public. Views that write ask for more (accounts/permissions.py).
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
+    # How often one user may ask. Over the limit is 429 with Retry-After.
+    # Callers without valid credentials never get this far; they are counted
+    # by accounts.throttling.FailedAuthenticationLimit.
+    'DEFAULT_THROTTLE_CLASSES': ['rest_framework.throttling.UserRateThrottle'],
+    'DEFAULT_THROTTLE_RATES': {'user': os.environ.get('THROTTLE_USER', '600/min')},
     'EXCEPTION_HANDLER': 'accounts.api_errors.exception_handler',
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'TEST_REQUEST_DEFAULT_FORMAT': 'json',
@@ -103,6 +108,9 @@ SPECTACULAR_SETTINGS = {
 }
 
 MIDDLEWARE = [
+    # First, so that it times everything below it and every log line has the request's id.
+    'accounts.observability.RequestMiddleware',
+    'accounts.throttling.FailedAuthenticationLimit',
     'django.middleware.security.SecurityMiddleware',
     # Serves the admin's and the browsable API's static files from the
     # application process, so the container needs no web server beside it.
@@ -174,6 +182,38 @@ CELERY_TASK_EAGER_PROPAGATES = True
 # for another. Tasks must therefore be safe to run twice.
 CELERY_TASK_ACKS_LATE = True
 CELERY_TASK_IGNORE_RESULT = True
+# What `celery -A financial_services beat` sends, and when.
+CELERY_BEAT_SCHEDULE = {
+    'purge-expired-idempotency-keys': {
+        'task': 'accounts.tasks.purge_expired_idempotency_keys',
+        'schedule': 24 * 60 * 60,
+    },
+}
+
+
+# Cache: where the rate limiter counts. One process's memory is enough for
+# development; with several processes each would count on its own, so with a
+# Redis configured the count is kept there.
+
+if CELERY_BROKER_URL.startswith('redis://'):
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': os.environ.get('CACHE_URL', CELERY_BROKER_URL),
+        }
+    }
+
+
+# Tokens and metrics
+
+# How many requests with missing or wrong credentials one address may make in a minute.
+FAILED_AUTH_LIMIT_PER_MINUTE = int(os.environ.get('FAILED_AUTH_LIMIT_PER_MINUTE', '20'))
+# Whether X-Forwarded-For and X-Forwarded-Proto come from a proxy that can be believed.
+TRUST_PROXY_HEADERS = env_bool('TRUST_PROXY_HEADERS')
+# A token is refused this many days after it was made.
+TOKEN_TTL_DAYS = int(os.environ.get('TOKEN_TTL_DAYS', '30'))
+# GET /metrics answers only to this bearer token, and not at all without one.
+METRICS_TOKEN = os.environ.get('METRICS_TOKEN', '')
 
 
 # Password validation
@@ -232,7 +272,7 @@ STORAGES = {
 if not DEBUG:
     SECURE_SSL_REDIRECT = env_bool('SECURE_SSL_REDIRECT', default=True)
     # A load balancer checks health over plain HTTP, from inside the network.
-    SECURE_REDIRECT_EXEMPT = [r'^healthz$']
+    SECURE_REDIRECT_EXEMPT = [r'^healthz$', r'^metrics$']
     SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', str(365 * 24 * 60 * 60)))
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
@@ -241,7 +281,7 @@ if not DEBUG:
     # Only when the proxy in front sets this header itself on every request
     # and strips it from what clients send; otherwise a client could claim
     # that a plain request was secure.
-    if env_bool('TRUST_PROXY_HEADERS'):
+    if TRUST_PROXY_HEADERS:
         SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 
@@ -252,10 +292,13 @@ LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
     'formatters': {
-        'line': {'format': '{asctime} {levelname} {name} {message}', 'style': '{'},
+        'line': {'format': '{asctime} {levelname} {request_id} {name} {message}', 'style': '{'},
+    },
+    'filters': {
+        'request_id': {'()': 'accounts.observability.RequestIdFilter'},
     },
     'handlers': {
-        'console': {'class': 'logging.StreamHandler', 'formatter': 'line'},
+        'console': {'class': 'logging.StreamHandler', 'formatter': 'line', 'filters': ['request_id']},
     },
     'root': {'handlers': ['console'], 'level': os.environ.get('LOG_LEVEL', 'INFO')},
 }

@@ -62,3 +62,11 @@ def tasks_run_in_process():
 
     app.conf.task_always_eager = True
     app.conf.task_eager_propagates = True
+
+
+@pytest.fixture(autouse=True)
+def rate_limit_starts_at_zero():
+    """The rate limiter counts in the cache; one test's requests are not the next one's."""
+    from django.core.cache import cache
+
+    cache.clear()

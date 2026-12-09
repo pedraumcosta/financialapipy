@@ -29,6 +29,7 @@ from accounts.errors import (
     UnbalancedEntry,
 )
 from accounts.models import Account, JournalEntry, JournalLine
+from accounts.observability import ENTRIES_POSTED
 
 # A line of an entry to post. debit_base and credit_base are the amounts in
 # the base currency of the account's entity; left as None, the ledger works
@@ -190,6 +191,8 @@ def post_to_locked_accounts(
         if 'journal_entry_period_open' in str(error) or 'accounting period' in str(error):
             raise PeriodClosed(f'{entry_date} is in a closed accounting period.')
         raise
+    # Counted when the entry is really there: after the commit, not before.
+    transaction.on_commit(ENTRIES_POSTED.inc)
     JournalLine.objects.bulk_create(
         JournalLine(
             entry=entry,
