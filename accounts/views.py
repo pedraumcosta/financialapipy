@@ -3,8 +3,15 @@ from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
 
-from accounts import access, approvals, bank, ledger, periods
-from accounts.errors import DraftNotFound, MatchNotFound, PeriodNotFound
+from accounts import access, approvals, bank, ledger, periods, receivables
+from accounts.errors import (
+    DraftNotFound,
+    InvoiceNotFound,
+    MatchNotFound,
+    PartyNotFound,
+    PaymentNotFound,
+    PeriodNotFound,
+)
 from accounts.idempotency import idempotent
 from accounts.models import (
     Account,
@@ -12,7 +19,10 @@ from accounts.models import (
     BankMatch,
     BankTransaction,
     DraftEntry,
+    Invoice,
     JournalEntry,
+    Party,
+    Payment,
     Transfer,
 )
 from accounts.pagination import NewestFirst, OldestFirst
@@ -30,6 +40,8 @@ from accounts.serializers import (
     AccountAccessSerializer,
     AccountSerializer,
     AccountUpdateSerializer,
+    AgingQuerySerializer,
+    AgingSerializer,
     ApprovalSerializer,
     BankImportResultSerializer,
     BankImportSerializer,
@@ -43,8 +55,15 @@ from accounts.serializers import (
     EntryRequestSerializer,
     EntrySearchSerializer,
     ErrorSerializer,
+    InvoiceQuerySerializer,
+    InvoiceRequestSerializer,
+    InvoiceSerializer,
     JournalEntrySerializer,
     ManualMatchSerializer,
+    PartyQuerySerializer,
+    PartySerializer,
+    PaymentRequestSerializer,
+    PaymentSerializer,
     PeriodCloseSerializer,
     PeriodSerializer,
     PostedFromBankLineSerializer,
@@ -55,6 +74,7 @@ from accounts.serializers import (
     TransferSerializer,
     TrialBalanceQuerySerializer,
     TrialBalanceSerializer,
+    VoidSerializer,
 )
 from accounts.usecases import (
     AccountNotFound,
@@ -561,6 +581,183 @@ class PeriodViewSet(IntegerIds, mixins.ListModelMixin, viewsets.GenericViewSet):
     @action(detail=True, methods=['post'])
     def reopen(self, request, pk):
         return Response(PeriodSerializer(periods.reopen_period(pk, reopened_by=request.user)).data)
+
+
+@extend_schema_view(
+    list=extend_schema(summary='List customers and vendors, oldest first', parameters=[PartyQuerySerializer]),
+    create=extend_schema(summary='Create a customer or a vendor'),
+    retrieve=extend_schema(summary='Read a party', parameters=[ID]),
+)
+class PartyViewSet(IntegerIds, mixins.CreateModelMixin, viewsets.GenericViewSet):
+    queryset = Party.objects.all()
+    serializer_class = PartySerializer
+    pagination_class = OldestFirst
+    permission_classes = [CanPost]
+
+    def list(self, request):
+        parties = Party.objects.all()
+        kind = validated(PartyQuerySerializer, request.query_params).get('kind')
+        if kind:
+            parties = parties.filter(kind=kind)
+        page = self.paginate_queryset(parties)
+        return self.get_paginated_response(PartySerializer(page, many=True).data)
+
+    def retrieve(self, request, pk):
+        try:
+            return Response(PartySerializer(Party.objects.get(pk=pk)).data)
+        except Party.DoesNotExist:
+            raise PartyNotFound(pk)
+
+
+@extend_schema_view(
+    list=extend_schema(summary='List invoices and bills, newest first', parameters=[InvoiceQuerySerializer]),
+    retrieve=extend_schema(
+        summary='Read an invoice or bill', parameters=[ID], responses={200: InvoiceSerializer, 404: ErrorSerializer}
+    ),
+    create=extend_schema(
+        summary='Draft an invoice (kind receivable) or a bill (kind payable); it posts nothing',
+        parameters=[IDEMPOTENCY_KEY],
+        request=InvoiceRequestSerializer,
+        responses={201: InvoiceSerializer, 404: ErrorSerializer, 422: ErrorSerializer},
+    ),
+    issue=extend_schema(
+        summary='Issue a draft: date it, number it, post its entry',
+        parameters=[ID, IDEMPOTENCY_KEY],
+        request=None,
+        responses={200: InvoiceSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+    void=extend_schema(
+        summary='Void an issued document that has no payments, by reversing its entry',
+        parameters=[ID],
+        request=VoidSerializer,
+        responses={200: InvoiceSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+)
+class InvoiceViewSet(IntegerIds, viewsets.GenericViewSet):
+    serializer_class = InvoiceSerializer
+    pagination_class = NewestFirst
+    permission_classes = [CanPost]
+
+    def get_invoice(self, pk):
+        try:
+            return Invoice.objects.prefetch_related('lines').get(pk=pk)
+        except Invoice.DoesNotExist:
+            raise InvoiceNotFound(pk)
+
+    def list(self, request):
+        filters = validated(InvoiceQuerySerializer, request.query_params)
+        invoices = Invoice.objects.prefetch_related('lines')
+        for name in ('kind', 'status'):
+            if name in filters:
+                invoices = invoices.filter(**{name: filters[name]})
+        if 'party' in filters:
+            invoices = invoices.filter(party_id=filters['party'])
+        page = self.paginate_queryset(invoices)
+        return self.get_paginated_response(InvoiceSerializer(page, many=True).data)
+
+    def retrieve(self, request, pk):
+        return Response(InvoiceSerializer(self.get_invoice(pk)).data)
+
+    @idempotent
+    def create(self, request):
+        data = validated(InvoiceRequestSerializer, request.data)
+        invoice = receivables.create_invoice(
+            data['kind'],
+            data['party'],
+            [
+                {
+                    'description': line['description'],
+                    'account': line['account_id'],
+                    'amount_minor': line['amount_minor'],
+                }
+                for line in data['lines']
+            ],
+            currency=data['currency'],
+            reference=data['reference'],
+            issued_on=data.get('issued_on'),
+            due_on=data.get('due_on'),
+        )
+        return Response(InvoiceSerializer(self.get_invoice(invoice.pk)).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    @idempotent
+    def issue(self, request, pk):
+        receivables.issue_invoice(pk, user=request.user)
+        return Response(InvoiceSerializer(self.get_invoice(pk)).data)
+
+    @action(detail=True, methods=['post'])
+    def void(self, request, pk):
+        data = validated(VoidSerializer, request.data)
+        receivables.void_invoice(pk, user=request.user, entry_date=data.get('entry_date'))
+        return Response(InvoiceSerializer(self.get_invoice(pk)).data)
+
+
+@extend_schema_view(
+    list=extend_schema(summary='List payments, newest first'),
+    retrieve=extend_schema(
+        summary='Read a payment', parameters=[ID], responses={200: PaymentSerializer, 404: ErrorSerializer}
+    ),
+    create=extend_schema(
+        summary='Record a payment received or made, applied in full to open documents',
+        parameters=[IDEMPOTENCY_KEY],
+        request=PaymentRequestSerializer,
+        responses={201: PaymentSerializer, **REFUSED},
+    ),
+    void=extend_schema(
+        summary='Void a payment: reverse its entry and reopen what it paid',
+        parameters=[ID],
+        request=VoidSerializer,
+        responses={200: PaymentSerializer, 404: ErrorSerializer, 409: ErrorSerializer},
+    ),
+)
+class PaymentViewSet(IntegerIds, viewsets.GenericViewSet):
+    serializer_class = PaymentSerializer
+    pagination_class = NewestFirst
+    permission_classes = [CanPost]
+
+    def get_payment(self, pk):
+        try:
+            return Payment.objects.prefetch_related('applications').get(pk=pk)
+        except Payment.DoesNotExist:
+            raise PaymentNotFound(pk)
+
+    def list(self, request):
+        page = self.paginate_queryset(Payment.objects.prefetch_related('applications'))
+        return self.get_paginated_response(PaymentSerializer(page, many=True).data)
+
+    def retrieve(self, request, pk):
+        return Response(PaymentSerializer(self.get_payment(pk)).data)
+
+    @idempotent
+    def create(self, request):
+        data = validated(PaymentRequestSerializer, request.data)
+        payment = receivables.record_payment(
+            data['kind'],
+            data['party'],
+            data['bank_account'],
+            data['amount_minor'],
+            [{'invoice': a['invoice_id'], 'amount_minor': a['amount_minor']} for a in data['applications']],
+            paid_on=data.get('paid_on'),
+            user=request.user,
+        )
+        return Response(PaymentSerializer(self.get_payment(payment.pk)).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    def void(self, request, pk):
+        data = validated(VoidSerializer, request.data)
+        receivables.void_payment(pk, user=request.user, entry_date=data.get('entry_date'))
+        return Response(PaymentSerializer(self.get_payment(pk)).data)
+
+
+@extend_schema(
+    summary='What each customer owes, or each vendor is owed, by days past due',
+    parameters=[AgingQuerySerializer],
+    responses={200: AgingSerializer},
+)
+@api_view(['GET'])
+def get_aging(request):
+    query = validated(AgingQuerySerializer, request.query_params)
+    return Response(AgingSerializer(receivables.aging(query['kind'], as_of=query.get('as_of'))).data)
 
 
 @extend_schema(

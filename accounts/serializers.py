@@ -7,8 +7,13 @@ from accounts.models import (
     BankTransaction,
     DraftEntry,
     DraftLine,
+    Invoice,
+    InvoiceLine,
     JournalEntry,
     JournalLine,
+    Party,
+    Payment,
+    PaymentApplication,
     Transfer,
 )
 
@@ -321,3 +326,129 @@ class PostedFromBankLineSerializer(serializers.Serializer):
 
 class SuggestedSerializer(serializers.Serializer):
     suggested = serializers.IntegerField()
+
+
+class PartySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Party
+        fields = ('id', 'kind', 'name', 'created_at')
+
+
+class PartyQuerySerializer(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=Party.Kind.choices, required=False)
+
+
+class InvoiceLineSerializer(serializers.ModelSerializer):
+    account = serializers.IntegerField(source='account_id')
+
+    class Meta:
+        model = InvoiceLine
+        fields = ('description', 'account', 'amount_minor')
+
+
+class InvoiceSerializer(serializers.ModelSerializer):
+    lines = InvoiceLineSerializer(many=True)
+    outstanding_minor = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Invoice
+        fields = (
+            'id',
+            'kind',
+            'party',
+            'status',
+            'number',
+            'reference',
+            'issued_on',
+            'due_on',
+            'currency',
+            'total_minor',
+            'paid_minor',
+            'outstanding_minor',
+            'entry',
+            'lines',
+            'created_at',
+        )
+        read_only_fields = fields
+
+
+class InvoiceRequestSerializer(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=Invoice.Kind.choices)
+    party = serializers.IntegerField()
+    currency = serializers.RegexField(r'^[A-Z]{3}\Z', default='USD')
+    reference = serializers.CharField(max_length=64, required=False, allow_blank=True, default='')
+    issued_on = serializers.DateField(required=False)
+    due_on = serializers.DateField(required=False)
+    lines = InvoiceLineSerializer(many=True, allow_empty=False, max_length=500)
+
+
+class InvoiceQuerySerializer(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=Invoice.Kind.choices, required=False)
+    status = serializers.ChoiceField(choices=Invoice.Status.choices, required=False)
+    party = serializers.IntegerField(required=False)
+
+
+class VoidSerializer(serializers.Serializer):
+    # The date of the reversing entry; today when left out.
+    entry_date = serializers.DateField(required=False)
+
+
+class PaymentApplicationSerializer(serializers.ModelSerializer):
+    invoice = serializers.IntegerField(source='invoice_id')
+
+    class Meta:
+        model = PaymentApplication
+        fields = ('invoice', 'amount_minor')
+
+
+class PaymentSerializer(serializers.ModelSerializer):
+    applications = PaymentApplicationSerializer(many=True)
+
+    class Meta:
+        model = Payment
+        fields = (
+            'id',
+            'kind',
+            'party',
+            'bank_account',
+            'paid_on',
+            'amount_minor',
+            'currency',
+            'entry',
+            'applications',
+            'voided_at',
+            'created_at',
+        )
+        read_only_fields = fields
+
+
+class PaymentRequestSerializer(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=Invoice.Kind.choices)
+    party = serializers.IntegerField()
+    bank_account = serializers.IntegerField()
+    amount_minor = serializers.IntegerField()
+    paid_on = serializers.DateField(required=False)
+    applications = PaymentApplicationSerializer(many=True, allow_empty=False, max_length=500)
+
+
+class AgingQuerySerializer(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=Invoice.Kind.choices, default=Invoice.Kind.RECEIVABLE)
+    as_of = serializers.DateField(required=False)
+
+
+class AgingPartySerializer(serializers.Serializer):
+    party = serializers.IntegerField()
+    name = serializers.CharField()
+    currency = serializers.CharField()
+    current = serializers.IntegerField()
+    days_1_30 = serializers.IntegerField()
+    days_31_60 = serializers.IntegerField()
+    days_61_90 = serializers.IntegerField()
+    days_over_90 = serializers.IntegerField()
+    total = serializers.IntegerField()
+
+
+class AgingSerializer(serializers.Serializer):
+    kind = serializers.CharField()
+    as_of = serializers.DateField()
+    parties = AgingPartySerializer(many=True)

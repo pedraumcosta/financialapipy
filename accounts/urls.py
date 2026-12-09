@@ -14,10 +14,14 @@ router.register('entries', views.EntryViewSet, basename='entry')
 router.register('periods', views.PeriodViewSet, basename='period')
 router.register('drafts', views.DraftViewSet, basename='draft')
 router.register('bank-matches', views.BankMatchViewSet, basename='bank-match')
+router.register('parties', views.PartyViewSet, basename='party')
+router.register('invoices', views.InvoiceViewSet, basename='invoice')
+router.register('payments', views.PaymentViewSet, basename='payment')
 
 urlpatterns = [
     path('api/v1/', include(router.urls)),
     path('api/v1/trial-balance', views.get_trial_balance, name='trial-balance'),
+    path('api/v1/aging', views.get_aging, name='aging'),
     # The OpenAPI description, generated from the views, and a page to read it.
     path('api/v1/schema', SpectacularAPIView.as_view(), name='schema'),
     path('api/v1/docs', SpectacularSwaggerView.as_view(url_name='schema'), name='docs'),

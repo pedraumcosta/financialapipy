@@ -583,6 +583,16 @@ def test_openapi_schema_is_generated(api_client, anonymous_client):
         '/api/v1/bank-matches/{id}',
         '/api/v1/bank-matches/{id}/confirm',
         '/api/v1/bank-matches/{id}/reject',
+        '/api/v1/parties',
+        '/api/v1/parties/{id}',
+        '/api/v1/invoices',
+        '/api/v1/invoices/{id}',
+        '/api/v1/invoices/{id}/issue',
+        '/api/v1/invoices/{id}/void',
+        '/api/v1/payments',
+        '/api/v1/payments/{id}',
+        '/api/v1/payments/{id}/void',
+        '/api/v1/aging',
     }
     post_entry = schema['paths']['/api/v1/entries']['post']
     assert 'Idempotency-Key' in [parameter['name'] for parameter in post_entry['parameters']]

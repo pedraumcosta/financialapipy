@@ -15,6 +15,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 11. [Milestone 7: periods and the close](#11-milestone-7-periods-and-the-close)
 12. [Milestone 8: approvals](#12-milestone-8-approvals)
 13. [Milestone 9: reconciliation](#13-milestone-9-reconciliation)
+14. [Milestone 10: receivables and payables](#14-milestone-10-receivables-and-payables)
 
 ## 1. Defects in the 2021 code
 
@@ -582,3 +583,37 @@ Tests: 264, up from 250.
 - **The dead-letter list is in the application database.** A failure caused by the database being unreachable cannot be recorded there.
 - **A close does not require the period's bank lines to be reconciled.**
 - **Posting from a bank line needs `post_entries`**; it cannot create a draft for approval.
+
+## 14. Milestone 10: receivables and payables
+
+Branch `modernize/m10-receivables`. The decisions are in [adr/0007-receivables-payables-and-the-control-account.md](adr/0007-receivables-payables-and-the-control-account.md).
+
+### What changed
+
+- **Parties**: customers and vendors.
+- **Invoices and bills** (`invoice`, `invoice_line`), one model with a kind. A draft posts nothing. Issuing posts one entry against the control account, `AR-<currency>` or `AP-<currency>`.
+- **Control accounts are closed to users.** Only this module posts to them, so their balance always equals the outstanding amount of the open documents. `verify_ledger` now checks that.
+- **Invoice numbers without gaps**, from a locked counter row, not a database sequence.
+- **Payments**, applied in full to one or more open documents of a party, under the documents' row locks. Voiding a payment reopens what it paid.
+- **Voiding a document** that has no payments reverses its entry.
+- **Aging**: `GET /api/v1/aging?kind=receivable` returns, per party, what is outstanding by days past due, as of any date, in one query.
+- Endpoints: `/api/v1/parties`, `/invoices`, `/invoices/<id>/issue`, `/void`, `/payments`, `/payments/<id>/void`, `/aging`.
+
+### Measured
+
+- Twelve invoices issued at the same moment: numbers 1 to 12, no gap and no duplicate.
+- An invoice that takes a number and then fails to post (its date is in a closed period): the next invoice gets that number.
+- Eight simultaneous payments for the whole of one invoice: one applied, seven refused with `invoice_not_open`; the control account ends at zero.
+- Aging over 15 parties: one query.
+
+Tests: 287, up from 264.
+
+### Deliberately missing after milestone 10
+
+- **No money on account**: a payment must be applied in full when it is recorded, and cannot be re-applied later.
+- **No credit notes, no editing of an issued document.** A correction is a void and a new document.
+- **No tax, discounts, or payment terms** beyond a due date (30 days by default).
+- **One currency per document**, and the payment must be in it.
+- **Bills are not approved.** Issuing a bill needs the right to post; it does not go through a draft and an approver.
+- **Issuing invoices is serialized** by the counter row. That is the price of gapless numbers.
+- **No statements, reminders or recurring invoices.**

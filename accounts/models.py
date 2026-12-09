@@ -556,3 +556,149 @@ class FailedTask(models.Model):
 
     class Meta:
         db_table = 'failed_task'
+
+
+class Party(models.Model):
+    """Someone the organisation invoices (a customer) or is billed by (a vendor)."""
+
+    class Kind(models.TextChoices):
+        CUSTOMER = 'customer'
+        VENDOR = 'vendor'
+
+    kind = models.CharField(max_length=8, choices=Kind.choices)
+    name = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'party'
+
+
+class DocumentSequence(models.Model):
+    """
+    The next number for a kind of document. The row is locked while a number
+    is taken and the number is used in the same transaction, so numbers have
+    no gaps: a transaction that rolls back gives its number back. A database
+    sequence would be faster and would leave a gap on every rollback.
+    """
+
+    name = models.CharField(max_length=32, unique=True)
+    next_number = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        db_table = 'document_sequence'
+
+
+class Invoice(models.Model):
+    """
+    A receivable (an invoice sent to a customer) or a payable (a bill from a
+    vendor). A draft has no effect on the books. Issuing it posts one entry
+    against the control account, and from then on its amount does not change:
+    it is paid, or voided by a reversing entry.
+    """
+
+    class Kind(models.TextChoices):
+        RECEIVABLE = 'receivable'
+        PAYABLE = 'payable'
+
+    class Status(models.TextChoices):
+        DRAFT = 'draft'
+        OPEN = 'open'
+        PAID = 'paid'
+        VOID = 'void'
+
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='invoices')
+    status = models.CharField(max_length=5, choices=Status.choices, default=Status.DRAFT)
+    # Assigned when a receivable is issued, without gaps. A bill has none.
+    number = models.PositiveIntegerField(null=True, blank=True)
+    # The vendor's own number on a bill, or a purchase-order number on an invoice.
+    reference = models.CharField(max_length=64, blank=True)
+    issued_on = models.DateField(null=True, blank=True)
+    due_on = models.DateField(null=True, blank=True)
+    currency = models.CharField(max_length=3, default='USD', validators=[validate_currency_code])
+    total_minor = models.BigIntegerField(default=0)
+    # A cache of the payments applied, kept under the row lock that applying one takes.
+    paid_minor = models.BigIntegerField(default=0)
+    entry = models.OneToOneField(JournalEntry, null=True, blank=True, on_delete=models.PROTECT, related_name='invoice')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'invoice'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['kind', 'number'], condition=Q(number__isnull=False), name='invoice_number_unique_per_kind'
+            ),
+            models.CheckConstraint(
+                condition=Q(paid_minor__gte=0) & Q(paid_minor__lte=F('total_minor')),
+                name='invoice_not_paid_more_than_its_total',
+            ),
+            # Only a draft may lack a date, a due date or an entry.
+            models.CheckConstraint(
+                condition=Q(status='draft') | Q(issued_on__isnull=False, due_on__isnull=False, entry__isnull=False),
+                name='invoice_issued_is_complete',
+            ),
+            models.CheckConstraint(
+                condition=~Q(status='paid') | Q(paid_minor=F('total_minor')),
+                name='invoice_paid_means_paid_in_full',
+            ),
+        ]
+        indexes = [
+            # What aging and the collections list read: open documents by due date.
+            models.Index(fields=['kind', 'due_on'], name='invoice_open_by_due', condition=Q(status='open')),
+        ]
+
+    @property
+    def outstanding_minor(self):
+        return self.total_minor - self.paid_minor
+
+
+class InvoiceLine(models.Model):
+    invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name='lines')
+    description = models.CharField(max_length=255)
+    # A revenue account on an invoice; an expense or asset account on a bill.
+    account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='+')
+    amount_minor = models.BigIntegerField()
+
+    class Meta:
+        db_table = 'invoice_line'
+        constraints = [
+            models.CheckConstraint(condition=Q(amount_minor__gt=0), name='invoice_line_amount_positive'),
+        ]
+
+
+class Payment(models.Model):
+    """
+    Money received from a customer or paid to a vendor, through a bank
+    account, applied in full to one or more open invoices or bills.
+    """
+
+    kind = models.CharField(max_length=10, choices=Invoice.Kind.choices)
+    party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='payments')
+    bank_account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='+')
+    paid_on = models.DateField()
+    amount_minor = models.BigIntegerField()
+    currency = models.CharField(max_length=3)
+    entry = models.OneToOneField(JournalEntry, on_delete=models.PROTECT, related_name='payment')
+    voided_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'payment'
+        constraints = [
+            models.CheckConstraint(condition=Q(amount_minor__gt=0), name='payment_amount_positive'),
+        ]
+
+
+class PaymentApplication(models.Model):
+    """How much of a payment went to one invoice."""
+
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name='applications')
+    invoice = models.ForeignKey(Invoice, on_delete=models.PROTECT, related_name='applications')
+    amount_minor = models.BigIntegerField()
+
+    class Meta:
+        db_table = 'payment_application'
+        constraints = [
+            models.CheckConstraint(condition=Q(amount_minor__gt=0), name='payment_application_amount_positive'),
+            models.UniqueConstraint(fields=['payment', 'invoice'], name='payment_applied_to_an_invoice_once'),
+        ]
