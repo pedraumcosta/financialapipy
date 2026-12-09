@@ -9,6 +9,8 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
+from accounts.tests.conftest import client_for, make_user
+
 from accounts import views
 from accounts.models import Account, IdempotencyKey, JournalEntry, Transfer
 from accounts.usecases import open_account
@@ -20,7 +22,7 @@ TIMEOUT = 10
 
 def post_transfer(client, from_account, to_account, amount_minor, key=None):
     headers = {'Idempotency-Key': key} if key is not None else {}
-    return client.post(reverse('post_transfer'), {
+    return client.post(reverse('transfer-list'), {
         'from_account': from_account.pk,
         'to_account': to_account.pk,
         'amount_minor': amount_minor,
@@ -68,7 +70,7 @@ def test_same_key_on_another_endpoint_is_422(api_client, casper, basil):
     post_transfer(api_client, casper, basil, 10000, key='order-42')
 
     response = api_client.post(
-        reverse('get_post_accounts'), {'name': 'New'}, headers={'Idempotency-Key': 'order-42'},
+        reverse('account-list'), {'name': 'New'}, headers={'Idempotency-Key': 'order-42'},
     )
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
@@ -76,7 +78,7 @@ def test_same_key_on_another_endpoint_is_422(api_client, casper, basil):
 
 
 def test_the_order_of_the_fields_in_the_body_does_not_matter(api_client, casper, basil):
-    url = reverse('post_transfer')
+    url = reverse('transfer-list')
     headers = {'Idempotency-Key': 'order-42'}
     api_client.post(url, {'from_account': casper.pk, 'to_account': basil.pk, 'amount_minor': 1}, headers=headers)
 
@@ -102,7 +104,7 @@ def test_a_refusal_is_stored_and_replayed_even_when_it_would_now_pass(api_client
 
 
 def test_a_malformed_body_is_not_stored(api_client, casper, basil):
-    url = reverse('post_transfer')
+    url = reverse('transfer-list')
     headers = {'Idempotency-Key': 'order-42'}
 
     assert api_client.post(url, {'from_account': casper.pk}, headers=headers).status_code == 400
@@ -110,8 +112,9 @@ def test_a_malformed_body_is_not_stored(api_client, casper, basil):
     assert not IdempotencyKey.objects.exists()
 
 
-def test_a_request_that_crashes_stores_neither_the_work_nor_the_key(casper, basil, monkeypatch):
+def test_a_request_that_crashes_stores_neither_the_work_nor_the_key(bookkeeper, casper, basil, monkeypatch):
     client = APIClient(raise_request_exception=False)
+    client.force_authenticate(bookkeeper)
 
     def crash_after_the_transfer(*args):
         real_transfer(*args)
@@ -161,7 +164,7 @@ def test_purge_command_deletes_only_expired_keys(api_client, casper, basil, caps
 
 
 def test_opening_an_account_honours_the_key(api_client):
-    url = reverse('get_post_accounts')
+    url = reverse('account-list')
     payload = {'name': 'Baptist', 'balance_minor': 40000}
 
     first = api_client.post(url, payload, headers={'Idempotency-Key': 'open-1'})
@@ -176,21 +179,22 @@ def test_opening_an_account_honours_the_key(api_client):
 
 class Request(threading.Thread):
 
-    def __init__(self, *arguments, **keywords):
+    def __init__(self, user, *arguments, **keywords):
         super().__init__(daemon=True)
+        self.user = user
         self.arguments = arguments
         self.keywords = keywords
         self.response = None
 
     def run(self):
         try:
-            self.response = post_transfer(APIClient(), *self.arguments, **self.keywords)
+            self.response = post_transfer(client_for(self.user), *self.arguments, **self.keywords)
         finally:
             connection.close()
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_second_request_while_the_first_is_in_flight_is_409(casper, basil, monkeypatch):
+def test_a_second_request_while_the_first_is_in_flight_is_409(bookkeeper, casper, basil, monkeypatch):
     in_flight = threading.Event()
     finish = threading.Event()
     real_transfer = views.transfer
@@ -202,11 +206,11 @@ def test_a_second_request_while_the_first_is_in_flight_is_409(casper, basil, mon
         return record
 
     monkeypatch.setattr(views, 'transfer', transfer_and_wait)
-    first = Request(casper, basil, 10000, key='order-42')
+    first = Request(bookkeeper, casper, basil, 10000, key='order-42')
     try:
         first.start()
         assert in_flight.wait(TIMEOUT)
-        second = post_transfer(APIClient(), casper, basil, 10000, key='order-42')
+        second = post_transfer(client_for(bookkeeper), casper, basil, 10000, key='order-42')
     finally:
         finish.set()
         first.join(TIMEOUT)
@@ -218,14 +222,14 @@ def test_a_second_request_while_the_first_is_in_flight_is_409(casper, basil, mon
     assert Transfer.objects.count() == 1
 
     # Once the first has committed, the same request is a replay.
-    third = post_transfer(APIClient(), casper, basil, 10000, key='order-42')
+    third = post_transfer(client_for(bookkeeper), casper, basil, 10000, key='order-42')
     assert (third.status_code, third.json()) == (201, first.response.json())
 
 
 @pytest.mark.django_db(transaction=True)
-def test_sixteen_concurrent_posts_with_one_key_create_one_entry(casper, basil):
+def test_sixteen_concurrent_posts_with_one_key_create_one_entry(bookkeeper, casper, basil):
     entries = JournalEntry.objects.count()
-    requests = [Request(casper, basil, 100, key='order-42') for _ in range(16)]
+    requests = [Request(bookkeeper, casper, basil, 100, key='order-42') for _ in range(16)]
     for request in requests:
         request.start()
     for request in requests:
@@ -243,11 +247,25 @@ def test_sixteen_concurrent_posts_with_one_key_create_one_entry(casper, basil):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_sixteen_concurrent_posts_without_a_key_create_sixteen_entries(casper, basil):
-    requests = [Request(casper, basil, 100) for _ in range(16)]
+def test_sixteen_concurrent_posts_without_a_key_create_sixteen_entries(bookkeeper, casper, basil):
+    requests = [Request(bookkeeper, casper, basil, 100) for _ in range(16)]
     for request in requests:
         request.start()
     for request in requests:
         request.join(TIMEOUT)
 
     assert Transfer.objects.count() == 16
+
+
+def test_a_key_belongs_to_the_user_who_sent_it(api_client, casper, basil):
+    other = client_for(make_user('other', 'post_entries'))
+    first = post_transfer(api_client, casper, basil, 10000, key='order-42')
+
+    # The same key and the same body from another user is another request.
+    second = post_transfer(other, casper, basil, 10000, key='order-42')
+
+    assert second.status_code == status.HTTP_201_CREATED
+    assert 'Idempotent-Replayed' not in second.headers
+    assert second.json()['id'] != first.json()['id']
+    assert Transfer.objects.count() == 2
+    assert IdempotencyKey.objects.count() == 2

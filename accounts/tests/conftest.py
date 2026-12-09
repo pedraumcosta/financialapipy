@@ -1,10 +1,43 @@
 import pytest
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from rest_framework.test import APIClient
 from accounts.usecases import open_account
 
 
+def make_user(username, *permissions):
+    user = get_user_model().objects.create_user(username)
+    user.user_permissions.set(Permission.objects.filter(
+        content_type__app_label='accounts', codename__in=permissions,
+    ))
+    return user
+
+
+def client_for(user):
+    client = APIClient()
+    client.force_authenticate(user)
+    return client
+
+
 @pytest.fixture
-def api_client():
+def bookkeeper(db):
+    """A user who may post and reverse."""
+    return make_user('bookkeeper', 'post_entries', 'reverse_entries')
+
+
+@pytest.fixture
+def api_client(bookkeeper):
+    return client_for(bookkeeper)
+
+
+@pytest.fixture
+def reader_client(db):
+    """A user who is logged in and has no permission to write."""
+    return client_for(make_user('reader'))
+
+
+@pytest.fixture
+def anonymous_client():
     return APIClient()
 
 

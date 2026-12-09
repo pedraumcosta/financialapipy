@@ -1,149 +1,165 @@
-from rest_framework.decorators import api_view
+from rest_framework import mixins, status, viewsets
+from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
-from rest_framework import status
+
 from accounts import bank, ledger
 from accounts.idempotency import idempotent
-from accounts.models import Account
+from accounts.models import Account, BankTransaction, JournalEntry, Transfer
+from accounts.pagination import NewestFirst, OldestFirst
+from accounts.permissions import CanPost, CanReverse
+from accounts.search import search_entries
 from accounts.serializers import (
     AccountSerializer,
     AccountUpdateSerializer,
     BankImportSerializer,
+    BankTransactionQuerySerializer,
+    BankTransactionSerializer,
+    EntryRequestSerializer,
+    EntrySearchSerializer,
+    JournalEntrySerializer,
+    ReversalRequestSerializer,
     TransferRequestSerializer,
     TransferSerializer,
     TrialBalanceQuerySerializer,
     TrialBalanceSerializer,
 )
-from accounts.usecases import (
-    AccountHasHistory,
-    AccountNotEmpty,
-    AccountNotFound,
-    CurrencyMismatch,
-    DomainError,
-    EntryAlreadyReversed,
-    EntryNotFound,
-    InsufficientFunds,
-    InvalidAmount,
-    InvalidEntry,
-    NotABankAccount,
-    NotAnAssetAccount,
-    SameAccount,
-    UnbalancedEntry,
-    delete_account,
-    open_account,
-    transfer,
-)
-
-# A 400 means the body could not be read as a request at all. These are for
-# requests that were understood and then refused by a business rule: 409 when
-# the refusal comes from the current state of an account, 422 when the
-# request is wrong whatever that state is.
-ERROR_STATUS = {
-    AccountNotFound: status.HTTP_404_NOT_FOUND,
-    InsufficientFunds: status.HTTP_409_CONFLICT,
-    AccountNotEmpty: status.HTTP_409_CONFLICT,
-    AccountHasHistory: status.HTTP_409_CONFLICT,
-    EntryNotFound: status.HTTP_404_NOT_FOUND,
-    EntryAlreadyReversed: status.HTTP_409_CONFLICT,
-    InvalidAmount: status.HTTP_422_UNPROCESSABLE_ENTITY,
-    SameAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
-    CurrencyMismatch: status.HTTP_422_UNPROCESSABLE_ENTITY,
-    NotAnAssetAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
-    NotABankAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
-    InvalidEntry: status.HTTP_422_UNPROCESSABLE_ENTITY,
-    UnbalancedEntry: status.HTTP_422_UNPROCESSABLE_ENTITY,
-}
+from accounts.usecases import AccountNotFound, EntryNotFound, delete_account, open_account, transfer
 
 
-def error_response(error):
-    body = {'code': error.code, 'detail': str(error)}
-    return Response(body, status=ERROR_STATUS[type(error)])
+class IntegerIds:
+    # Anything else in the id position of a path is a 404, not a failed query.
+    lookup_value_regex = '[0-9]+'
 
 
-@api_view(['GET', 'DELETE', 'PUT'])
-def get_delete_update_account(request, pk):
-    # delete a single account, if it is empty
-    if request.method == 'DELETE':
+def validated(serializer_class, data):
+    serializer = serializer_class(data=data)
+    serializer.is_valid(raise_exception=True)
+    return serializer.validated_data
+
+
+class AccountViewSet(IntegerIds, viewsets.GenericViewSet):
+    """
+    The chart of accounts. Every write goes through a use case: the viewset
+    does not use DRF's create and destroy mixins, because opening an account
+    may post an entry and deleting one has rules.
+    """
+    queryset = Account.objects.all()
+    serializer_class = AccountSerializer
+    pagination_class = OldestFirst
+    permission_classes = [CanPost]
+
+    def get_account(self):
         try:
-            delete_account(pk)
-        except DomainError as error:
-            return error_response(error)
-        return Response(status=status.HTTP_204_NO_CONTENT)
+            return Account.objects.get(pk=self.kwargs['pk'])
+        except Account.DoesNotExist:
+            raise AccountNotFound(self.kwargs['pk'])
 
-    try:
-        account = Account.objects.get(pk=pk)
-    except Account.DoesNotExist:
-        return error_response(AccountNotFound(pk))
+    def list(self, request):
+        page = self.paginate_queryset(self.get_queryset())
+        return self.get_paginated_response(AccountSerializer(page, many=True).data)
 
-    # get details of a single account
-    if request.method == 'GET':
-        serializer = AccountSerializer(account)
-        return Response(serializer.data)
-    # update the name of a single account
-    elif request.method == 'PUT':
-        serializer = AccountUpdateSerializer(account, data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-
-@api_view(['GET', 'POST'])
-@idempotent
-def get_post_accounts(request):
-    # get all accounts
-    if request.method == 'GET':
-        accounts = Account.objects.order_by('pk')
-        serializer = AccountSerializer(accounts, many=True)
-        return Response(serializer.data)
-    # open an account; an opening balance is posted as a journal entry
-    elif request.method == 'POST':
-        serializer = AccountSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        try:
-            account = open_account(**serializer.validated_data)
-        except DomainError as error:
-            return error_response(error)
+    @idempotent
+    def create(self, request):
+        account = open_account(**validated(AccountSerializer, request.data))
         return Response(AccountSerializer(account).data, status=status.HTTP_201_CREATED)
 
+    def retrieve(self, request, pk):
+        return Response(AccountSerializer(self.get_account()).data)
 
-@api_view(['POST'])
-@idempotent
-def post_transfer(request):
-    serializer = TransferRequestSerializer(data=request.data)
-    if not serializer.is_valid():
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    data = serializer.validated_data
-    try:
+    def update(self, request, pk):
+        serializer = AccountUpdateSerializer(self.get_account(), data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+    def destroy(self, request, pk):
+        delete_account(pk)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=['get', 'post'], url_path='bank-transactions')
+    def bank_transactions(self, request, pk):
+        if request.method == 'POST':
+            # No Idempotency-Key here: the import is idempotent by its data.
+            # The bank's own id for each line is the key.
+            lines = validated(BankImportSerializer, request.data)['transactions']
+            imported = bank.import_bank_transactions(pk, lines)
+            return Response({
+                'received': len(lines),
+                'imported': len(imported),
+                'duplicates': len(lines) - len(imported),
+            })
+
+        matched = validated(BankTransactionQuerySerializer, request.query_params)['matched']
+        lines = BankTransaction.objects.filter(bank_account=self.get_account())
+        if matched is not None:
+            lines = lines.filter(matched_entry__isnull=not matched)
+        paginator = NewestFirst()
+        page = paginator.paginate_queryset(lines, request, view=self)
+        return paginator.get_paginated_response(BankTransactionSerializer(page, many=True).data)
+
+
+class TransferViewSet(IntegerIds, mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    queryset = Transfer.objects.all()
+    serializer_class = TransferSerializer
+    pagination_class = NewestFirst
+    permission_classes = [CanPost]
+
+    @idempotent
+    def create(self, request):
+        data = validated(TransferRequestSerializer, request.data)
         record = transfer(data['from_account'], data['to_account'], data['amount_minor'])
-    except DomainError as error:
-        return error_response(error)
-    return Response(TransferSerializer(record).data, status=status.HTTP_201_CREATED)
+        return Response(TransferSerializer(record).data, status=status.HTTP_201_CREATED)
+
+
+class EntryViewSet(IntegerIds, viewsets.GenericViewSet):
+    """
+    The journal. GET lists and searches it; POST posts a balanced entry;
+    POST <id>/reversal posts the entry that undoes one. There is no PUT and
+    no DELETE, and the database would refuse them.
+    """
+    serializer_class = JournalEntrySerializer
+    pagination_class = NewestFirst
+    permission_classes = [CanPost]
+
+    @staticmethod
+    def with_lines(entries):
+        # Two more queries for the whole page, not two per entry.
+        return entries.select_related('reversed_by').prefetch_related('lines')
+
+    def get_entry(self, pk):
+        try:
+            return self.with_lines(JournalEntry.objects.all()).get(pk=pk)
+        except JournalEntry.DoesNotExist:
+            raise EntryNotFound(pk)
+
+    def list(self, request):
+        filters = validated(EntrySearchSerializer, request.query_params)
+        page = self.paginate_queryset(self.with_lines(search_entries(**filters)))
+        return self.get_paginated_response(JournalEntrySerializer(page, many=True).data)
+
+    def retrieve(self, request, pk):
+        return Response(JournalEntrySerializer(self.get_entry(pk)).data)
+
+    @idempotent
+    def create(self, request):
+        data = validated(EntryRequestSerializer, request.data)
+        entry = ledger.post_entry(
+            [(line['account'], line['debit_minor'], line['credit_minor']) for line in data['lines']],
+            memo=data['memo'],
+            entry_date=data.get('entry_date'),
+        )
+        return Response(JournalEntrySerializer(self.get_entry(entry.pk)).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], permission_classes=[CanReverse])
+    @idempotent
+    def reversal(self, request, pk):
+        data = validated(ReversalRequestSerializer, request.data)
+        reversal = ledger.reverse_entry(pk, memo=data.get('memo'))
+        return Response(JournalEntrySerializer(self.get_entry(reversal.pk)).data, status=status.HTTP_201_CREATED)
 
 
 @api_view(['GET'])
 def get_trial_balance(request):
-    query = TrialBalanceQuerySerializer(data=request.query_params)
-    if not query.is_valid():
-        return Response(query.errors, status=status.HTTP_400_BAD_REQUEST)
-    report = ledger.trial_balance(as_of=query.validated_data.get('as_of'))
+    query = validated(TrialBalanceQuerySerializer, request.query_params)
+    report = ledger.trial_balance(as_of=query.get('as_of'))
     return Response(TrialBalanceSerializer(report).data)
-
-
-@api_view(['POST'])
-def post_bank_transactions(request, pk):
-    # No Idempotency-Key here: the import is idempotent by its data. The
-    # bank's own id for each line is the key.
-    serializer = BankImportSerializer(data=request.data)
-    if not serializer.is_valid():
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    lines = serializer.validated_data['transactions']
-    try:
-        imported = bank.import_bank_transactions(pk, lines)
-    except DomainError as error:
-        return error_response(error)
-    return Response({
-        'received': len(lines),
-        'imported': len(imported),
-        'duplicates': len(lines) - len(imported),
-    })

@@ -1,6 +1,9 @@
+from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
 from django.db.models import F, Func, Q
+from django.db.models.functions import Upper
 
 validate_currency_code = RegexValidator(
     r'^[A-Z]{3}\Z', 'Enter a three-letter currency code, such as USD.'
@@ -89,6 +92,19 @@ class JournalEntry(models.Model):
 
     class Meta:
         db_table = 'journal_entry'
+        permissions = [
+            ('post_entries', 'Can open accounts, post entries and transfers, and import bank feeds'),
+            ('reverse_entries', 'Can reverse a posted entry'),
+        ]
+        indexes = [
+            # Substring search on the memo. A B-tree cannot serve a pattern
+            # that starts with a wildcard; trigrams can. The index is on
+            # UPPER(memo) because that is what the ORM's icontains compares:
+            # UPPER(memo) LIKE UPPER('%rent%'). An index on memo itself is
+            # never used by that query (a test reads the plan to check).
+            GinIndex(OpClass(Upper('memo'), name='gin_trgm_ops'), name='journal_entry_memo_trgm'),
+            models.Index(name='journal_entry_date', fields=['entry_date']),
+        ]
         constraints = [
             models.CheckConstraint(
                 condition=~Q(reverses=F('id')),
@@ -191,7 +207,10 @@ class IdempotencyKey(models.Model):
     It is written in the transaction that did the work, so the key exists if
     and only if the work was committed.
     """
-    key = models.CharField(max_length=255, unique=True)
+    # A key belongs to the user who sent it: two users may use the same key,
+    # and neither can replay the other's response.
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+    key = models.CharField(max_length=255)
     # SHA-256 of the method, the path and the body: the same key with a
     # different request is a client error, not a replay.
     request_fingerprint = models.CharField(max_length=64)
@@ -201,3 +220,6 @@ class IdempotencyKey(models.Model):
 
     class Meta:
         db_table = 'idempotency_key'
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'key'], name='idempotency_key_unique_per_user'),
+        ]

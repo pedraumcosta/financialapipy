@@ -1,4 +1,4 @@
-from accounts.models import Account, BankTransaction, Transfer
+from accounts.models import Account, BankTransaction, JournalEntry, JournalLine, Transfer
 from rest_framework import serializers
 
 
@@ -73,3 +73,70 @@ class BankLineSerializer(serializers.ModelSerializer):
 
 class BankImportSerializer(serializers.Serializer):
     transactions = BankLineSerializer(many=True, allow_empty=False, max_length=5000)
+
+
+class BankTransactionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BankTransaction
+        fields = ('id', 'bank_account', 'external_id', 'posted_on', 'amount_minor', 'description',
+                  'matched_entry', 'created_at')
+
+
+class BankTransactionQuerySerializer(serializers.Serializer):
+    matched = serializers.BooleanField(required=False, allow_null=True, default=None)
+
+
+class JournalLineSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = JournalLine
+        fields = ('id', 'account', 'debit_minor', 'credit_minor', 'currency')
+
+
+class JournalEntrySerializer(serializers.ModelSerializer):
+    lines = JournalLineSerializer(many=True)
+    reversed_by = serializers.SerializerMethodField()
+
+    class Meta:
+        model = JournalEntry
+        fields = ('id', 'entry_date', 'memo', 'posted_at', 'reverses', 'reversed_by', 'lines')
+
+    def get_reversed_by(self, entry):
+        # The reverse side of a one-to-one raises when there is no row.
+        reversal = getattr(entry, 'reversed_by', None)
+        return reversal.pk if reversal else None
+
+
+class EntryLineRequestSerializer(serializers.Serializer):
+    account = serializers.IntegerField()
+    debit_minor = serializers.IntegerField(default=0)
+    credit_minor = serializers.IntegerField(default=0)
+
+
+class EntryRequestSerializer(serializers.Serializer):
+    memo = serializers.CharField(max_length=2000)
+    entry_date = serializers.DateField(required=False)
+    lines = EntryLineRequestSerializer(many=True, allow_empty=False, max_length=1000)
+
+
+class ReversalRequestSerializer(serializers.Serializer):
+    memo = serializers.CharField(max_length=2000, required=False)
+
+
+class EntrySearchSerializer(serializers.Serializer):
+    """
+    The filters of GET /api/v1/entries. All optional, combined with AND.
+    """
+    # Three characters is one trigram: shorter patterns cannot use the index.
+    q = serializers.CharField(required=False, min_length=3, max_length=200)
+    account = serializers.IntegerField(required=False)
+    amount_min = serializers.IntegerField(required=False, min_value=0)
+    amount_max = serializers.IntegerField(required=False, min_value=0)
+    date_from = serializers.DateField(required=False)
+    date_to = serializers.DateField(required=False)
+
+    def validate(self, filters):
+        if filters.get('amount_min', 0) > filters.get('amount_max', float('inf')):
+            raise serializers.ValidationError({'amount_max': 'amount_max is below amount_min.'})
+        if 'date_from' in filters and 'date_to' in filters and filters['date_from'] > filters['date_to']:
+            raise serializers.ValidationError({'date_to': 'date_to is before date_from.'})
+        return filters

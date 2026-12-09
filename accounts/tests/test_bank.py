@@ -178,7 +178,7 @@ def test_an_entry_explains_at_most_one_bank_line(casper, basil):
 # The endpoint
 
 def import_url(account):
-    return reverse('post_bank_transactions', kwargs={'pk': account.pk})
+    return reverse('account-bank-transactions', kwargs={'pk': account.pk})
 
 
 def test_import_endpoint_reports_new_lines_and_duplicates(api_client, casper):
@@ -216,5 +216,5 @@ def test_import_endpoint_refusals(api_client, casper):
     response = api_client.post(import_url(loan), payload)
     assert (response.status_code, response.data['code']) == (422, 'not_a_bank_account')
 
-    response = api_client.post(reverse('post_bank_transactions', kwargs={'pk': 2 ** 40}), payload)
+    response = api_client.post(reverse('account-bank-transactions', kwargs={'pk': 2 ** 40}), payload)
     assert (response.status_code, response.data['code']) == (404, 'account_not_found')
