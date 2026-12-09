@@ -19,7 +19,7 @@ from hypothesis import strategies as st
 
 from accounts import ledger
 from accounts.ledger import credit, debit
-from accounts.models import Account, JournalEntry, JournalLine, Transfer
+from accounts.models import Account, JournalEntry, JournalLine, Transfer, default_entity
 from accounts.usecases import (
     AccountNotFound,
     EntryAlreadyReversed,
@@ -334,8 +334,8 @@ def test_trial_balance_debits_equal_credits(casper, basil):
 
     assert report['balanced']
     assert report['totals'] == [
-        {'currency': 'EUR', 'debit_minor': 5000, 'credit_minor': 5000},
-        {'currency': 'USD', 'debit_minor': 180025, 'credit_minor': 180025},
+        {'entity': default_entity().pk, 'currency': 'EUR', 'debit_minor': 5000, 'credit_minor': 5000},
+        {'entity': default_entity().pk, 'currency': 'USD', 'debit_minor': 180025, 'credit_minor': 180025},
     ]
     by_id = {account.pk: account for account in report['accounts']}
     assert ledger.balance_from_lines(by_id[casper.pk]) == 90000

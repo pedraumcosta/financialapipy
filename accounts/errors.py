@@ -203,3 +203,22 @@ class PaymentExceedsInvoice(DomainError):
 
 class PaymentAlreadyVoided(DomainError):
     code = 'payment_already_voided'
+
+
+class EntityNotFound(DomainError):
+    code = 'entity_not_found'
+
+    def __init__(self, entity_id):
+        super().__init__(f'Entity {entity_id} does not exist.')
+
+
+class DifferentEntities(DomainError):
+    code = 'different_entities'
+
+
+class SameEntity(DomainError):
+    code = 'same_entity'
+
+
+class AccountCodeTaken(DomainError):
+    code = 'account_code_taken'

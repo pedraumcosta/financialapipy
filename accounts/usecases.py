@@ -1,17 +1,20 @@
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
 from django.utils import timezone
 
 from accounts import ledger
 from accounts.errors import (  # noqa: F401  (the errors are part of this module's interface)
     AccountClosed,
+    AccountCodeTaken,
     AccountHasHistory,
     AccountNotEmpty,
     AccountNotFound,
     BalanceLimitExceeded,
     Busy,
     CurrencyMismatch,
+    DifferentEntities,
     DomainError,
+    EntityNotFound,
     EntryAlreadyReversed,
     EntryNotFound,
     InsufficientFunds,
@@ -21,34 +24,55 @@ from accounts.errors import (  # noqa: F401  (the errors are part of this module
     NotAnAssetAccount,
     PeriodClosed,
     SameAccount,
+    SameEntity,
     UnbalancedEntry,
 )
-from accounts.models import Account, AccountType, Transfer
+from accounts.models import Account, AccountType, Entity, Transfer, default_entity
 
 
-def opening_balance_account(currency):
-    """The equity account that is the other side of every opening balance in `currency`."""
+def system_account(entity, code, name, type, currency, **extra):
+    """An account the system keeps for an entity, found by its code and created on first use."""
     account, _ = Account.objects.get_or_create(
-        code=f'OPENING-{currency}',
-        defaults={
-            'name': f'Opening balances ({currency})',
-            'type': AccountType.EQUITY,
-            'currency': currency,
-        },
+        entity=entity,
+        code=code,
+        defaults={'name': name, 'type': type, 'currency': currency, **extra},
     )
     return account
 
 
-def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, code=None, posted_by=None):
+def opening_balance_account(entity, currency):
+    """The equity account that is the other side of every opening balance of the entity in `currency`."""
+    return system_account(entity, f'OPENING-{currency}', f'Opening balances ({currency})', AccountType.EQUITY, currency)
+
+
+def get_entity(entity_id):
+    if entity_id is None:
+        return default_entity()
+    try:
+        return Entity.objects.get(pk=entity_id)
+    except Entity.DoesNotExist:
+        raise EntityNotFound(entity_id)
+
+
+def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, code=None, posted_by=None, entity=None):
     """
-    Create an account. An opening balance is not a number written on the
-    account: it is an entry between the account and the opening-balance
-    equity account, so it appears in the journal like any other money.
+    Create an account in an entity (the main one unless told otherwise). An
+    opening balance is not a number written on the account: it is an entry
+    between the account and the entity's opening-balance equity account, so
+    it appears in the journal like any other money.
     """
     with transaction.atomic():
-        account = Account.objects.create(name=name, currency=currency, type=type, code=code)
+        entity = get_entity(entity)
+        try:
+            # Its own savepoint: a refused insert must not spoil the caller's transaction.
+            with transaction.atomic():
+                account = Account.objects.create(entity=entity, name=name, currency=currency, type=type, code=code)
+        except IntegrityError as error:
+            if 'account_code_unique_per_entity' in str(error):
+                raise AccountCodeTaken(f'Entity {entity.code} already has an account with the code {code}.')
+            raise
         if balance_minor:
-            equity = opening_balance_account(currency)
+            equity = opening_balance_account(entity, currency)
             if account.is_debit_normal:
                 lines = [ledger.debit(account.pk, balance_minor), ledger.credit(equity.pk, balance_minor)]
             else:
@@ -56,6 +80,84 @@ def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, 
             ledger.post_entry(lines, memo='Opening balance', posted_by=posted_by)
             account.refresh_from_db()
         return account
+
+
+def create_entity(code, name, base_currency='USD', parent=None):
+    parent_entity = None
+    if parent is not None:
+        try:
+            parent_entity = Entity.objects.get(pk=parent)
+        except Entity.DoesNotExist:
+            raise EntityNotFound(parent)
+    return Entity.objects.create(code=code, name=name, base_currency=base_currency, parent=parent_entity)
+
+
+def intercompany_account(entity, counterparty, currency):
+    """
+    What `counterparty` owes `entity` in `currency`, net: positive when it
+    owes, negative when `entity` owes it. Each of the two entities has one
+    such account for the other, and the two balances are always opposite.
+    """
+    return system_account(
+        entity,
+        f'IC-{counterparty.code}-{currency}',
+        f'Intercompany: {counterparty.name} ({currency})',
+        AccountType.ASSET,
+        currency,
+        counterparty=counterparty,
+    )
+
+
+def intercompany_transfer(from_account_id, to_account_id, amount_minor, posted_by=None):
+    """
+    Move money from an asset account of one entity to an asset account of
+    another. Each entity's books must balance on their own, so the entry has
+    four lines: the paying entity credits its bank and debits what the other
+    now owes it; the receiving entity debits its bank and credits what it
+    now owes. The two intercompany balances mirror each other and cancel
+    when the entities are consolidated.
+    """
+    if not ledger.is_amount(amount_minor) or amount_minor == 0:
+        raise InvalidAmount('amount_minor must be a positive integer.')
+    if from_account_id == to_account_id:
+        raise SameAccount('from_account and to_account must be different accounts.')
+    with transaction.atomic():
+        # Read first, without a lock, to find the two intercompany accounts;
+        # the posting then locks all four in primary-key order like any other.
+        ends = Account.objects.select_related('entity').in_bulk([from_account_id, to_account_id])
+        for account_id in (from_account_id, to_account_id):
+            if account_id not in ends:
+                raise AccountNotFound(account_id)
+        source, destination = ends[from_account_id], ends[to_account_id]
+        for account in (source, destination):
+            if account.type != AccountType.ASSET:
+                raise NotAnAssetAccount(f'Account {account.pk} is a {account.type} account.')
+        if source.entity_id == destination.entity_id:
+            raise SameEntity('Both accounts belong to the same entity; this is an ordinary transfer.')
+        if source.currency != destination.currency:
+            raise CurrencyMismatch(
+                f'Account {source.pk} is in {source.currency} '
+                f'and account {destination.pk} is in {destination.currency}.'
+            )
+        due_from_receiver = intercompany_account(source.entity, destination.entity, source.currency)
+        due_from_payer = intercompany_account(destination.entity, source.entity, source.currency)
+        entry = ledger.post_entry(
+            [
+                ledger.credit(source.pk, amount_minor),
+                ledger.debit(due_from_receiver.pk, amount_minor),
+                ledger.debit(destination.pk, amount_minor),
+                ledger.credit(due_from_payer.pk, amount_minor),
+            ],
+            memo=f'Intercompany transfer from {source.entity.code} to {destination.entity.code}',
+            posted_by=posted_by,
+        )
+        return Transfer.objects.create(
+            from_account=source,
+            to_account=destination,
+            amount_minor=amount_minor,
+            currency=source.currency,
+            entry=entry,
+        )
 
 
 def transfer(from_account_id, to_account_id, amount_minor, posted_by=None):
@@ -80,6 +182,11 @@ def transfer(from_account_id, to_account_id, amount_minor, posted_by=None):
         for account in (source, destination):
             if account.type != AccountType.ASSET:
                 raise NotAnAssetAccount(f'Account {account.pk} is a {account.type} account.')
+        if source.entity_id != destination.entity_id:
+            raise DifferentEntities(
+                'The accounts belong to different entities. An intercompany transfer '
+                "keeps each entity's books balanced."
+            )
         if source.currency != destination.currency:
             raise CurrencyMismatch(
                 f'Account {source.pk} is in {source.currency} '

@@ -6,7 +6,7 @@ from django.utils import timezone
 from rest_framework import status
 
 from accounts.api_errors import ERROR_STATUS
-from accounts.models import Account, JournalEntry, Transfer
+from accounts.models import Account, JournalEntry, Transfer, default_entity
 from accounts.serializers import (
     AccountSerializer,
     AccountUpdateSerializer,
@@ -94,9 +94,10 @@ def test_create_account_with_a_code_and_a_type(api_client):
     assert response.status_code == status.HTTP_201_CREATED
     assert (response.data['code'], response.data['type']) == ('2100', 'liability')
 
+    # A code is unique within an entity.
     response = api_client.post(reverse('account-list'), payload)
-    assert response.status_code == status.HTTP_400_BAD_REQUEST
-    assert 'code' in response.data
+    assert (response.status_code, response.data['code']) == (status.HTTP_409_CONFLICT, 'account_code_taken')
+    assert Account.objects.filter(code='2100').count() == 1
 
 
 def test_create_account_without_a_balance_starts_at_zero(api_client):
@@ -354,7 +355,7 @@ def test_trial_balance(api_client, casper, basil):
     assert response.data['balanced'] is True
     assert response.data['as_of'] is None
     assert response.data['totals'] == [
-        {'currency': 'USD', 'debit_minor': 175025, 'credit_minor': 175025},
+        {'entity': default_entity().pk, 'currency': 'USD', 'debit_minor': 175025, 'credit_minor': 175025},
     ]
     rows = {row['id']: (row['debit_minor'], row['credit_minor']) for row in response.data['accounts']}
     assert rows == {
@@ -371,7 +372,9 @@ def test_trial_balance_as_of_a_date_leaves_out_later_entries(api_client, casper,
 
     assert response.status_code == status.HTTP_200_OK
     assert response.data['as_of'] == yesterday.isoformat()
-    assert response.data['totals'] == [{'currency': 'USD', 'debit_minor': 0, 'credit_minor': 0}]
+    assert response.data['totals'] == [
+        {'entity': default_entity().pk, 'currency': 'USD', 'debit_minor': 0, 'credit_minor': 0}
+    ]
 
     response = api_client.get(reverse('trial-balance'), {'as_of': 'yesterday'})
     assert response.status_code == status.HTTP_400_BAD_REQUEST
