@@ -7,6 +7,7 @@ been stored. The name is hashed to the 64-bit number PostgreSQL wants. Two
 names can hash to the same number; the only effect is that they wait for
 each other.
 """
+
 from django.db import connection
 
 

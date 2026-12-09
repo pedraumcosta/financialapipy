@@ -15,8 +15,7 @@ class Command(BaseCommand):
         for total in ledger.trial_balance()['totals']:
             if total['debit_minor'] != total['credit_minor']:
                 problems.append(
-                    f"{total['currency']}: debits are {total['debit_minor']}, "
-                    f"credits are {total['credit_minor']}"
+                    f'{total["currency"]}: debits are {total["debit_minor"]}, credits are {total["credit_minor"]}'
                 )
         if problems:
             raise CommandError('\n'.join(problems))

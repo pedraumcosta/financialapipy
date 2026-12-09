@@ -7,6 +7,7 @@ The balance rule is a deferred constraint trigger: it runs at commit. A test
 that pytest-django wraps in a transaction never commits, so the tests of the
 database rules are marked transaction=True.
 """
+
 import threading
 
 import pytest
@@ -45,14 +46,16 @@ def insert_entry(*lines):
     """Write an entry with the ORM, without the service."""
     entry = JournalEntry.objects.create(entry_date=timezone.localdate(), memo='Written directly')
     JournalLine.objects.bulk_create(
-        JournalLine(entry=entry, account=account, debit_minor=debit_minor,
-                    credit_minor=credit_minor, currency=account.currency)
+        JournalLine(
+            entry=entry, account=account, debit_minor=debit_minor, credit_minor=credit_minor, currency=account.currency
+        )
         for account, debit_minor, credit_minor in lines
     )
     return entry
 
 
 # Posting
+
 
 def test_transfer_posts_one_entry_with_two_lines(casper, basil):
     opening_entries = JournalEntry.objects.count()
@@ -98,15 +101,18 @@ def test_only_an_equity_account_may_go_below_zero(casper):
         ledger.post_entry([debit(loan.pk, 150001), credit(equity.pk, 150001)], memo='Too much')
 
 
-@pytest.mark.parametrize('lines', [
-    [],
-    [(1, 100, 0)],
-    [(1, 100, 0), (2, 100, 100)],
-    [(1, 100, 0), (2, 0, 0)],
-    [(1, 100, 0), (2, 0, -100)],
-    [(1, 100.0, 0), (2, 0, 100)],
-    [(1, True, 0), (2, 0, 1)],
-])
+@pytest.mark.parametrize(
+    'lines',
+    [
+        [],
+        [(1, 100, 0)],
+        [(1, 100, 0), (2, 100, 100)],
+        [(1, 100, 0), (2, 0, 0)],
+        [(1, 100, 0), (2, 0, -100)],
+        [(1, 100.0, 0), (2, 0, 100)],
+        [(1, True, 0), (2, 0, 1)],
+    ],
+)
 def test_post_entry_refuses_malformed_lines(lines):
     with pytest.raises(InvalidEntry):
         ledger.post_entry(lines, memo='Malformed')
@@ -116,7 +122,7 @@ def test_post_entry_refuses_malformed_lines(lines):
 
 def test_post_entry_refuses_an_unknown_account(casper):
     with pytest.raises(AccountNotFound):
-        ledger.post_entry([debit(casper.pk, 100), credit(2 ** 40, 100)], memo='Nowhere')
+        ledger.post_entry([debit(casper.pk, 100), credit(2**40, 100)], memo='Nowhere')
 
 
 def test_entry_with_unequal_debits_and_credits_is_refused(casper, basil):
@@ -166,6 +172,7 @@ def test_database_refuses_a_line_with_both_sides_or_neither(casper, basil):
 
 # Immutability
 
+
 @pytest.mark.django_db(transaction=True)
 def test_posted_entry_and_lines_cannot_be_updated_or_deleted(casper, basil):
     entry = transfer(casper.pk, basil.pk, 10000).entry
@@ -210,6 +217,7 @@ def test_an_entry_can_be_posted_inside_a_savepoint(casper, basil):
 
 # Reversal
 
+
 def test_reversal_creates_a_linked_entry_with_flipped_lines(casper, basil):
     entry = transfer(casper.pk, basil.pk, 10000).entry
 
@@ -250,7 +258,7 @@ def test_reversal_is_refused_when_the_money_has_moved_on(casper, basil):
 
 def test_reversal_of_an_unknown_entry():
     with pytest.raises(EntryNotFound):
-        ledger.reverse_entry(2 ** 40)
+        ledger.reverse_entry(2**40)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -282,11 +290,14 @@ def test_eight_concurrent_reversals_of_one_entry_post_one(casper, basil):
 
 # Balances are the sum of the lines
 
+
 @settings(max_examples=50, deadline=None)
-@given(st.lists(
-    st.tuples(st.integers(0, 3), st.integers(0, 3), st.integers(1, 1500)),
-    max_size=25,
-))
+@given(
+    st.lists(
+        st.tuples(st.integers(0, 3), st.integers(0, 3), st.integers(1, 1500)),
+        max_size=25,
+    )
+)
 def test_account_balance_equals_sum_of_its_lines(moves):
     # One savepoint per example, rolled back, so each starts from nothing.
     with transaction.atomic():

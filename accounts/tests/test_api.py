@@ -2,6 +2,7 @@
 The shape of the API: who may call it, how lists page, how the journal is
 read, posted to, reversed and searched.
 """
+
 import datetime
 
 import pytest
@@ -103,9 +104,16 @@ def test_posting_and_reversing_are_separate_permissions(casper, basil):
 
 # Paths
 
+
 def test_paths_work_with_and_without_a_trailing_slash(api_client, casper):
-    for path in ('/api/v1/accounts', '/api/v1/accounts/', f'/api/v1/accounts/{casper.pk}',
-                 f'/api/v1/accounts/{casper.pk}/', '/api/v1/entries', '/api/v1/transfers/'):
+    for path in (
+        '/api/v1/accounts',
+        '/api/v1/accounts/',
+        f'/api/v1/accounts/{casper.pk}',
+        f'/api/v1/accounts/{casper.pk}/',
+        '/api/v1/entries',
+        '/api/v1/transfers/',
+    ):
         assert api_client.get(path).status_code == 200, path
 
 
@@ -115,6 +123,7 @@ def test_an_id_that_is_not_a_number_is_404(api_client):
 
 
 # Pagination
+
 
 def test_list_endpoints_are_paginated_and_stable_under_inserts(api_client, casper, basil):
     for _ in range(5):
@@ -155,10 +164,11 @@ def test_transfers_can_be_read(api_client, casper, basil):
     response = api_client.get(reverse('transfer-detail', kwargs={'pk': record.pk}))
 
     assert response.data['entry'] == record.entry_id
-    assert api_client.get(reverse('transfer-detail', kwargs={'pk': 2 ** 40})).status_code == 404
+    assert api_client.get(reverse('transfer-detail', kwargs={'pk': 2**40})).status_code == 404
 
 
 # The journal
+
 
 def test_an_entry_is_read_with_its_lines(api_client, casper, basil):
     entry = transfer(casper.pk, basil.pk, 100).entry
@@ -171,7 +181,7 @@ def test_an_entry_is_read_with_its_lines(api_client, casper, basil):
     lines = [(line['account'], line['debit_minor'], line['credit_minor']) for line in response.data['lines']]
     assert sorted(lines) == sorted([(basil.pk, 100, 0), (casper.pk, 0, 100)])
 
-    missing = api_client.get(reverse('entry-detail', kwargs={'pk': 2 ** 40}))
+    missing = api_client.get(reverse('entry-detail', kwargs={'pk': 2**40}))
     assert (missing.status_code, missing.data['code']) == (404, 'entry_not_found')
 
 
@@ -212,20 +222,26 @@ def test_post_an_entry(api_client, casper):
     assert Account.objects.get(pk=casper.pk).balance_minor == 1
 
 
-@pytest.mark.parametrize('lines, status_code, code', [
-    ([(100, 0), (0, 99)], 422, 'unbalanced_entry'),
-    ([(100, 100), (0, 100)], 422, 'invalid_entry'),
-    ([(100, 0)], 422, 'invalid_entry'),
-    ([(200000, 0), (0, 200000)], 409, 'insufficient_funds'),
-])
+@pytest.mark.parametrize(
+    'lines, status_code, code',
+    [
+        ([(100, 0), (0, 99)], 422, 'unbalanced_entry'),
+        ([(100, 100), (0, 100)], 422, 'invalid_entry'),
+        ([(100, 0)], 422, 'invalid_entry'),
+        ([(200000, 0), (0, 200000)], 409, 'insufficient_funds'),
+    ],
+)
 def test_post_an_entry_that_a_rule_refuses(api_client, casper, basil, lines, status_code, code):
     entries = JournalEntry.objects.count()
     # Casper is credited: 200,000 is more than it holds.
     accounts = [basil.pk, casper.pk]
-    payload = {'memo': 'Refused', 'lines': [
-        {'account': account, 'debit_minor': debit_minor, 'credit_minor': credit_minor}
-        for account, (debit_minor, credit_minor) in zip(accounts, lines, strict=False)
-    ]}
+    payload = {
+        'memo': 'Refused',
+        'lines': [
+            {'account': account, 'debit_minor': debit_minor, 'credit_minor': credit_minor}
+            for account, (debit_minor, credit_minor) in zip(accounts, lines, strict=False)
+        ],
+    }
 
     response = api_client.post(reverse('entry-list'), payload)
 
@@ -233,13 +249,16 @@ def test_post_an_entry_that_a_rule_refuses(api_client, casper, basil, lines, sta
     assert JournalEntry.objects.count() == entries
 
 
-@pytest.mark.parametrize('payload', [
-    {},
-    {'memo': 'No lines', 'lines': []},
-    {'memo': '', 'lines': [{'account': 1, 'debit_minor': 1}, {'account': 2, 'credit_minor': 1}]},
-    {'memo': 'Bad', 'lines': [{'account': 'cash', 'debit_minor': 1}, {'account': 2, 'credit_minor': 1}]},
-    {'memo': 'Bad', 'lines': [{'account': 1, 'debit_minor': 1.5}, {'account': 2, 'credit_minor': 1}]},
-])
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {},
+        {'memo': 'No lines', 'lines': []},
+        {'memo': '', 'lines': [{'account': 1, 'debit_minor': 1}, {'account': 2, 'credit_minor': 1}]},
+        {'memo': 'Bad', 'lines': [{'account': 'cash', 'debit_minor': 1}, {'account': 2, 'credit_minor': 1}]},
+        {'memo': 'Bad', 'lines': [{'account': 1, 'debit_minor': 1.5}, {'account': 2, 'credit_minor': 1}]},
+    ],
+)
 def test_post_an_entry_with_a_malformed_body(api_client, payload):
     assert api_client.post(reverse('entry-list'), payload).status_code == 400
 
@@ -266,7 +285,7 @@ def test_reversal_endpoint(api_client, casper, basil):
 
     again = api_client.post(url)
     assert (again.status_code, again.data['code']) == (409, 'entry_already_reversed')
-    missing = api_client.post(reverse('entry-reversal', kwargs={'pk': 2 ** 40}))
+    missing = api_client.post(reverse('entry-reversal', kwargs={'pk': 2**40}))
     assert (missing.status_code, missing.data['code']) == (404, 'entry_not_found')
 
 
@@ -283,21 +302,25 @@ def test_reversal_honours_the_idempotency_key(api_client, casper, basil):
 
 # Search
 
+
 @pytest.fixture
 def journal(casper, basil):
     rent = open_account('Rent', type='expense')
     return {
         'rent': ledger.post_entry(
             [debit(rent.pk, 120000 - 30000), credit(casper.pk, 90000)],
-            memo='December rent, 12 Harbour Street', entry_date=datetime.date(2026, 12, 1),
+            memo='December rent, 12 Harbour Street',
+            entry_date=datetime.date(2026, 12, 1),
         ),
         'small': ledger.post_entry(
             [debit(basil.pk, 250), credit(casper.pk, 250)],
-            memo='Refund of parking', entry_date=datetime.date(2026, 12, 5),
+            memo='Refund of parking',
+            entry_date=datetime.date(2026, 12, 5),
         ),
         'november': ledger.post_entry(
             [debit(rent.pk, 5000), credit(basil.pk, 5000)],
-            memo='November RENT top-up', entry_date=datetime.date(2026, 11, 28),
+            memo='November RENT top-up',
+            entry_date=datetime.date(2026, 11, 28),
         ),
         'rent_account': rent,
     }
@@ -333,7 +356,8 @@ def test_search_finds_by_memo_substring_and_by_amount_range(api_client, journal,
 def test_the_account_and_the_amount_must_hold_for_the_same_line(api_client, journal, casper, basil):
     fees = open_account('Fees', type='expense')
     split = ledger.post_entry(
-        [debit(basil.pk, 900), debit(fees.pk, 100), credit(casper.pk, 1000)], memo='Split',
+        [debit(basil.pk, 900), debit(fees.pk, 100), credit(casper.pk, 1000)],
+        memo='Split',
     )
 
     assert search(api_client, account=fees.pk, amount_min=100, amount_max=100) == {split.pk}
@@ -347,15 +371,18 @@ def test_an_entry_with_several_matching_lines_is_returned_once(api_client, journ
     assert len(ids(response)) == len(set(ids(response)))
 
 
-@pytest.mark.parametrize('filters', [
-    {'q': 're'},
-    {'amount_min': -1},
-    {'amount_min': 'lots'},
-    {'amount_min': 200, 'amount_max': 100},
-    {'date_from': 'December'},
-    {'date_from': '2026-12-02', 'date_to': '2026-12-01'},
-    {'account': 'cash'},
-])
+@pytest.mark.parametrize(
+    'filters',
+    [
+        {'q': 're'},
+        {'amount_min': -1},
+        {'amount_min': 'lots'},
+        {'amount_min': 200, 'amount_max': 100},
+        {'date_from': 'December'},
+        {'date_from': '2026-12-02', 'date_to': '2026-12-01'},
+        {'account': 'cash'},
+    ],
+)
 def test_search_refuses_malformed_filters(api_client, filters):
     assert api_client.get(reverse('entry-list'), filters).status_code == 400
 
@@ -390,13 +417,21 @@ def test_search_uses_the_index(journal):
 
 # Bank lines
 
+
 def test_bank_lines_can_be_listed_and_filtered_by_match(api_client, casper, basil):
     entry = transfer(casper.pk, basil.pk, 500).entry
     matched = BankTransaction.objects.create(
-        bank_account=casper, external_id='a', posted_on=TODAY, amount_minor=-500, matched_entry=entry,
+        bank_account=casper,
+        external_id='a',
+        posted_on=TODAY,
+        amount_minor=-500,
+        matched_entry=entry,
     )
     unmatched = BankTransaction.objects.create(
-        bank_account=casper, external_id='b', posted_on=TODAY, amount_minor=-7,
+        bank_account=casper,
+        external_id='b',
+        posted_on=TODAY,
+        amount_minor=-7,
     )
     BankTransaction.objects.create(bank_account=basil, external_id='a', posted_on=TODAY, amount_minor=500)
     url = reverse('account-bank-transactions', kwargs={'pk': casper.pk})
@@ -405,13 +440,13 @@ def test_bank_lines_can_be_listed_and_filtered_by_match(api_client, casper, basi
     assert ids(api_client.get(url, {'matched': 'true'})) == [matched.pk]
     assert ids(api_client.get(url, {'matched': 'false'})) == [unmatched.pk]
     assert api_client.get(url).data['results'][1]['matched_entry'] == entry.pk
-    missing = api_client.get(reverse('account-bank-transactions', kwargs={'pk': 2 ** 40}))
+    missing = api_client.get(reverse('account-bank-transactions', kwargs={'pk': 2**40}))
     assert missing.status_code == 404
 
 
 # Limits
 
-MAX_MINOR = 2 ** 63 - 1
+MAX_MINOR = 2**63 - 1
 
 
 def test_health_needs_no_credentials(anonymous_client):
@@ -420,7 +455,7 @@ def test_health_needs_no_credentials(anonymous_client):
     assert (response.status_code, response.json()) == (200, {'status': 'ok'})
 
 
-@pytest.mark.parametrize('amount_minor', [MAX_MINOR + 1, 10 ** 30])
+@pytest.mark.parametrize('amount_minor', [MAX_MINOR + 1, 10**30])
 def test_an_amount_no_bigint_can_hold_is_refused_by_name(api_client, casper, basil, amount_minor):
     response = api_client.post(reverse('transfer-list'), transfer_payload(casper, basil, amount_minor))
     assert (response.status_code, response.data['code']) == (422, 'invalid_amount')
@@ -445,15 +480,15 @@ def test_a_balance_no_bigint_can_hold_is_refused_by_name(api_client):
     assert ledger.accounts_out_of_balance() == []
 
 
-@pytest.mark.parametrize('account_id', [MAX_MINOR + 1, 10 ** 30, 0, -1])
+@pytest.mark.parametrize('account_id', [MAX_MINOR + 1, 10**30, 0, -1])
 def test_an_account_id_no_bigint_can_hold_is_not_found(api_client, casper, account_id):
     payload = {'from_account': casper.pk, 'to_account': account_id, 'amount_minor': 1}
 
     response = api_client.post(reverse('transfer-list'), payload)
 
     assert (response.status_code, response.data['code']) == (404, 'account_not_found')
-    assert api_client.get(f'/api/v1/accounts/{10 ** 30}').status_code == 404
-    assert api_client.get(f'/api/v1/entries/{10 ** 30}').status_code == 404
+    assert api_client.get(f'/api/v1/accounts/{10**30}').status_code == 404
+    assert api_client.get(f'/api/v1/entries/{10**30}').status_code == 404
 
 
 @pytest.mark.django_db(transaction=True)
@@ -481,7 +516,9 @@ def test_a_request_that_waits_too_long_for_a_lock_is_503_and_changes_nothing(boo
         with connection.cursor() as cursor:
             cursor.execute("SET lock_timeout = '100ms'")
         response = client_for(bookkeeper).post(
-            reverse('transfer-list'), transfer_payload(casper, basil), headers={'Idempotency-Key': 'slow-1'},
+            reverse('transfer-list'),
+            transfer_payload(casper, basil),
+            headers={'Idempotency-Key': 'slow-1'},
         )
     finally:
         release.set()
@@ -494,6 +531,87 @@ def test_a_request_that_waits_too_long_for_a_lock_is_503_and_changes_nothing(boo
     assert Account.objects.get(pk=casper.pk).balance_minor == 100000
     # No key was stored, so the retry runs.
     retry = client_for(bookkeeper).post(
-        reverse('transfer-list'), transfer_payload(casper, basil), headers={'Idempotency-Key': 'slow-1'},
+        reverse('transfer-list'),
+        transfer_payload(casper, basil),
+        headers={'Idempotency-Key': 'slow-1'},
     )
     assert retry.status_code == 201
+
+
+# Who posted it
+
+
+def test_an_entry_records_who_posted_it(api_client, bookkeeper, casper, basil):
+    opened = api_client.post(reverse('account-list'), {'name': 'New', 'balance_minor': 500})
+    moved = api_client.post(reverse('transfer-list'), transfer_payload(casper, basil))
+    posted = api_client.post(
+        reverse('entry-list'),
+        {
+            'memo': 'By hand',
+            'lines': [
+                {'account': basil.pk, 'debit_minor': 5},
+                {'account': casper.pk, 'credit_minor': 5},
+            ],
+        },
+    )
+    approver = make_user('approver', 'reverse_entries')
+    undone = client_for(approver).post(reverse('entry-reversal', kwargs={'pk': posted.data['id']}))
+
+    assert posted.data['posted_by'] == bookkeeper.pk
+    assert undone.data['posted_by'] == approver.pk
+    assert JournalEntry.objects.get(pk=moved.data['entry']).posted_by == bookkeeper
+    opening = JournalEntry.objects.get(lines__account_id=opened.data['id'])
+    assert opening.posted_by == bookkeeper
+    # The fixtures were opened by code, for no user.
+    assert JournalEntry.objects.filter(lines__account=casper).order_by('pk').first().posted_by is None
+
+
+def test_a_user_who_posted_cannot_be_deleted(api_client, bookkeeper, casper, basil):
+    from django.db.models import ProtectedError
+
+    api_client.post(reverse('transfer-list'), transfer_payload(casper, basil))
+
+    with pytest.raises(ProtectedError):
+        bookkeeper.delete()
+
+
+# The OpenAPI description
+
+
+def test_openapi_schema_is_generated(api_client, anonymous_client):
+    response = api_client.get(reverse('schema'), {'format': 'json'})
+
+    assert response.status_code == 200
+    schema = response.json()
+    assert schema['openapi'].startswith('3.')
+    assert set(schema['paths']) == {
+        '/api/v1/accounts',
+        '/api/v1/accounts/{id}',
+        '/api/v1/accounts/{id}/bank-transactions',
+        '/api/v1/transfers',
+        '/api/v1/transfers/{id}',
+        '/api/v1/entries',
+        '/api/v1/entries/{id}',
+        '/api/v1/entries/{id}/reversal',
+        '/api/v1/trial-balance',
+    }
+    post_entry = schema['paths']['/api/v1/entries']['post']
+    assert 'Idempotency-Key' in [parameter['name'] for parameter in post_entry['parameters']]
+    assert set(post_entry['responses']) == {'201', '404', '409', '422'}
+    search = {parameter['name'] for parameter in schema['paths']['/api/v1/entries']['get']['parameters']}
+    assert {'q', 'account', 'amount_min', 'amount_max', 'date_from', 'date_to', 'cursor'} <= search
+    # No update or delete of an entry exists to describe.
+    assert set(schema['paths']['/api/v1/entries/{id}']) == {'get'}
+
+    assert anonymous_client.get(reverse('schema')).status_code == 401
+
+
+def test_the_admin_shows_the_journal_and_cannot_change_it(casper, basil, client, django_user_model):
+    entry = transfer(casper.pk, basil.pk, 100).entry
+    client.force_login(django_user_model.objects.create_superuser('root'))
+
+    assert client.get('/admin/accounts/journalentry/').status_code == 200
+    assert client.get(f'/admin/accounts/journalentry/{entry.pk}/change/').status_code == 200
+    assert client.post(f'/admin/accounts/journalentry/{entry.pk}/delete/', {'post': 'yes'}).status_code == 403
+    assert client.get('/admin/accounts/journalentry/add/').status_code == 403
+    assert JournalEntry.objects.filter(pk=entry.pk).exists()

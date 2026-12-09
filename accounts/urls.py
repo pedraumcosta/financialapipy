@@ -1,4 +1,5 @@
 from django.urls import include, path
+from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from rest_framework.routers import SimpleRouter
 
 from . import views
@@ -14,4 +15,7 @@ router.register('entries', views.EntryViewSet, basename='entry')
 urlpatterns = [
     path('api/v1/', include(router.urls)),
     path('api/v1/trial-balance', views.get_trial_balance, name='trial-balance'),
+    # The OpenAPI description, generated from the views, and a page to read it.
+    path('api/v1/schema', SpectacularAPIView.as_view(), name='schema'),
+    path('api/v1/docs', SpectacularSwaggerView.as_view(url_name='schema'), name='docs'),
 ]

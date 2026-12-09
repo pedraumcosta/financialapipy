@@ -13,16 +13,19 @@ BEFORE_LEDGER = '0007_transfer'
 OPENING_BALANCES = '0009_opening_balances'
 
 
-@pytest.mark.parametrize('balance, balance_minor', [
-    (650.25, 65025),
-    (1000.0, 100000),
-    (0.0, 0),
-    (0.29, 29),  # int(0.29 * 100) is 28
-    (0.1 + 0.2, 30),  # 0.30000000000000004
-    (0.19999999999999998, 20),  # what the 2021 code stored for 0.30 - 0.10
-    (0.125, 12),  # a tie goes to the even neighbour...
-    (0.135, 14),  # ...in both directions
-])
+@pytest.mark.parametrize(
+    'balance, balance_minor',
+    [
+        (650.25, 65025),
+        (1000.0, 100000),
+        (0.0, 0),
+        (0.29, 29),  # int(0.29 * 100) is 28
+        (0.1 + 0.2, 30),  # 0.30000000000000004
+        (0.19999999999999998, 20),  # what the 2021 code stored for 0.30 - 0.10
+        (0.125, 12),  # a tie goes to the even neighbour...
+        (0.135, 14),  # ...in both directions
+    ],
+)
 def test_to_minor_units(balance, balance_minor):
     assert backfill.to_minor_units(balance) == balance_minor
 
@@ -89,6 +92,7 @@ def test_contract_stops_on_a_negative_2021_balance(migrate_accounts):
 
 
 # The ledger: balances become opening entries
+
 
 @pytest.mark.django_db(transaction=True)
 def test_opening_balance_migration_preserves_every_balance(migrate_accounts):

@@ -8,9 +8,12 @@ from accounts.usecases import open_account
 
 def make_user(username, *permissions):
     user = get_user_model().objects.create_user(username)
-    user.user_permissions.set(Permission.objects.filter(
-        content_type__app_label='accounts', codename__in=permissions,
-    ))
+    user.user_permissions.set(
+        Permission.objects.filter(
+            content_type__app_label='accounts',
+            codename__in=permissions,
+        )
+    )
     return user
 
 

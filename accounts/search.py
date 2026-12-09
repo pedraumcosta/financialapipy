@@ -27,7 +27,7 @@ def search_entries(q=None, account=None, amount_min=None, amount_max=None, date_
     if amount_min is not None or amount_max is not None:
         # One side of a line is always zero, so its amount is the other side.
         low = amount_min if amount_min is not None else 0
-        high = amount_max if amount_max is not None else 2 ** 63 - 1
+        high = amount_max if amount_max is not None else 2**63 - 1
         lines = lines.filter(Q(debit_minor__range=(max(low, 1), high)) | Q(credit_minor__range=(max(low, 1), high)))
         filtered_by_line = True
     if filtered_by_line:

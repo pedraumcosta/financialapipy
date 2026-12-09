@@ -6,6 +6,7 @@ per transfer. The interleavings are forced with barriers and events, and by
 asking PostgreSQL which sessions are waiting for a lock; nothing depends on
 timing.
 """
+
 import threading
 import time
 
@@ -60,8 +61,7 @@ def wait_for_blocked_sessions(count):
     while time.monotonic() < deadline:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT count(*) FROM pg_stat_activity"
-                " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
             )
             if cursor.fetchone()[0] == count:
                 return
@@ -79,6 +79,7 @@ def total_money():
 
 
 # The 2021 algorithm
+
 
 def test_2021_algorithm_creates_money_when_two_transfers_interleave():
     source = Account.objects.create(name='Source', balance_minor=1000)
@@ -106,10 +107,7 @@ def test_2021_algorithm_reports_twenty_transfers_and_applies_one():
     destination = Account.objects.create(name='Destination')
     all_have_read = threading.Barrier(20, timeout=TIMEOUT)
 
-    workers = [
-        Worker(legacy_transfer, source.pk, destination.pk, 100, all_have_read.wait)
-        for _ in range(20)
-    ]
+    workers = [Worker(legacy_transfer, source.pk, destination.pk, 100, all_have_read.wait) for _ in range(20)]
     start_all(workers)
     join_all(workers)
 
@@ -119,6 +117,7 @@ def test_2021_algorithm_reports_twenty_transfers_and_applies_one():
 
 
 # The current use case
+
 
 def test_second_transfer_waits_for_the_first_and_is_then_refused():
     source = open_account('Source', balance_minor=1000)

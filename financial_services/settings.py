@@ -42,8 +42,7 @@ SECRET_KEY = os.environ.get('SECRET_KEY', '')
 if not SECRET_KEY:
     if not DEBUG:
         raise ImproperlyConfigured(
-            'SECRET_KEY is not set. Set it in the environment, or set DEBUG=1 '
-            'for local development (see .env.example).'
+            'SECRET_KEY is not set. Set it in the environment, or set DEBUG=1 for local development (see .env.example).'
         )
     # The prefix makes `manage.py check --deploy` flag this key (security.W009).
     SECRET_KEY = 'django-insecure-local-development-only'
@@ -65,6 +64,7 @@ INSTALLED_APPS = [
     'accounts',
     'rest_framework',
     'rest_framework.authtoken',
+    'drf_spectacular',
 ]
 
 REST_FRAMEWORK = {
@@ -79,7 +79,22 @@ REST_FRAMEWORK = {
         'rest_framework.permissions.IsAuthenticated',
     ],
     'EXCEPTION_HANDLER': 'accounts.api_errors.exception_handler',
-    'TEST_REQUEST_DEFAULT_FORMAT': 'json'
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    'TEST_REQUEST_DEFAULT_FORMAT': 'json',
+}
+
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'financialapipy',
+    'DESCRIPTION': 'A double-entry ledger API. Amounts are integers in minor units (cents for USD).',
+    'VERSION': '1.0.0',
+    'SCHEMA_PATH_PREFIX': '/api/v1',
+    'SERVE_INCLUDE_SCHEMA': False,
+    # Like everything else, the description is for users of the API.
+    'SERVE_PERMISSIONS': ['rest_framework.permissions.IsAuthenticated'],
+    'POSTPROCESSING_HOOKS': [
+        'drf_spectacular.hooks.postprocess_schema_enums',
+        'accounts.schema.without_trailing_slashes',
+    ],
 }
 
 MIDDLEWARE = [
@@ -136,7 +151,7 @@ DATABASES = {
             # behind one long transaction while every later query queues
             # behind the migration. With it, the request gets a 503 it can
             # retry and the migration fails fast and is run again.
-            'options': f"-c lock_timeout={int(os.environ.get('DB_LOCK_TIMEOUT_MS', '5000'))}",
+            'options': f'-c lock_timeout={int(os.environ.get("DB_LOCK_TIMEOUT_MS", "5000"))}',
         },
     }
 }
@@ -197,7 +212,8 @@ STORAGES = {
     'staticfiles': {
         # Hashed file names and compressed copies, built by collectstatic.
         # In development the files are served as they are.
-        'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage' if DEBUG
+        'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'
+        if DEBUG
         else 'whitenoise.storage.CompressedManifestStaticFilesStorage',
     },
 }
