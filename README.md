@@ -1,73 +1,82 @@
-# Financial API Documentation
+# financialapipy
 
-This API is a prototype to provide financial services for the back-office of an institution. The design, development and roadmap is intended to demonstrate a software development rationale based on best practices.
+A small accounting API on Django and PostgreSQL: a chart of accounts, a double-entry journal that the database keeps balanced and append-only, transfers, bank-feed import with matching, and search.
 
-Questions to this works should be sent to `pcosta@gmail.com`.
+It is also a before-and-after. I wrote the first version in 2021 as a prototype, on Django 1.11 and MySQL. In December 2026 I rebuilt it in five milestones, one pull request each, the way I would build it now. The 2021 code is kept at the tag `v2021-prototype` and its history is not rewritten, so every claim below can be checked against it.
 
-## State of this repo
+Questions: `pcosta@gmail.com`.
 
-This repository is a prototype written in 2021 on Django 1.11 and MySQL. That version is kept at the tag `v2021-prototype`. It is being rebuilt in December 2026, one milestone at a time. [docs/MODERNIZATION.md](docs/MODERNIZATION.md) lists what was wrong with the 2021 code, what replaced it, what was measured and what is still missing.
+## What was wrong, and what replaced it
 
-Milestones 1 to 4 are done. The code runs on Python 3.12, Django 5.2 LTS and PostgreSQL 16, money is stored as integer minor units, and a transfer is atomic, safe under concurrency and recorded. Since milestone 2 every balance is the sum of the lines of a double-entry journal that the database keeps balanced and append-only. Since milestone 3 a repeated request with an `Idempotency-Key` has one effect, and a bank feed can be imported twice without storing a line twice. Since milestone 4 the API requires authentication, separates the permission to post from the permission to reverse, pages every list by cursor and searches the journal. It is not packaged for deployment yet.
+[docs/MODERNIZATION.md](docs/MODERNIZATION.md) lists 22 defects in the 2021 code with file and line, and has one section per milestone with what changed, what was measured and what is still missing. The short version:
 
-# Build and Development
+| In 2021 | Now | Evidence |
+|---|---|---|
+| A balance was a `float`. An account holding 0.30 that sent 0.10 was left with 0.19999999999999998. | Integer minor units and a currency code, in the database and in the API. | [Decision 1](docs/adr/0001-money-as-integer-minor-units.md); migrations `0004` to `0006` convert existing balances in three steps |
+| A transfer was a `GET` that read two balances, checked one and wrote both, with no lock. Two transfers of 600 from an account holding 1,000 both succeeded. | A `POST` that locks the rows in primary-key order, checks and writes in one transaction, and is refused when the money is not there. | `accounts/tests/test_concurrency.py` runs the 2021 algorithm and the current one through the same forced interleavings |
+| A balance was a number that code overwrote. Nothing said why it had its value. | The sum of immutable journal lines. An entry that does not balance cannot commit; a posted entry cannot be changed, only reversed. The database enforces both, whatever code writes to it. | [Decision 2](docs/adr/0002-where-the-ledger-rules-live.md); `accounts/tests/test_ledger.py` |
+| A request repeated after a timeout moved the money twice. | An `Idempotency-Key` makes it take effect once. 16 simultaneous copies of one request produce one transfer. | [Decision 3](docs/adr/0003-the-idempotency-store.md); `accounts/tests/test_idempotency.py` |
+| Every endpoint was public. | Token or session authentication. Posting and reversing are separate permissions. | `accounts/tests/test_api.py` |
+| Lists returned every row. There was no way to read a transfer. | Cursor pagination everywhere. The journal can be searched by memo, account, amount and date, with an index the tests check is used. | MODERNIZATION section 8 |
+| The secret key was in the repository. Django 1.11 had been out of support since 2020. | Settings from the environment; the app refuses to start without a key. Python 3.12, Django 5.2 LTS, PostgreSQL 16. | `financial_services/settings.py` |
+| No CI, no container, tests on Django's runner. | 211 tests on pytest; CI runs lint, a type check of the service layer, the deployment checklist with warnings as errors, the tests against PostgreSQL, and an image build. | `.github/workflows/ci.yml` |
 
-### Requirements
-1. Python 3.12
-2. Docker with Compose, which runs PostgreSQL 16
-3. Django 5.2 LTS, Django Rest Framework 3.18 and psycopg 3, installed from `requirements.txt`
+What it still is not: a product. There are no accounting periods, no close, no multi-entity or multi-currency consolidation, no approval workflow and no audit trail of who posted what. The limitations are listed at the end, and in full at the end of each section of the modernization notes.
 
-### Build
-1. Clone git repository
+## Run it
+
+Requirements: Python 3.12, and Docker with Compose for PostgreSQL 16.
+
 ```
 git clone https://github.com/pedraumcosta/financialapipy.git
 cd financialapipy
-```
-
-2. Create a virtual environment and install the pinned dependencies
-```
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
-```
 
-3. Load the settings into the shell. They are read from environment variables, which `.env.example` lists; `.env` is ignored by git.
-```
 cp .env.example .env
-set -a; source .env; set +a
-```
+set -a; source .env; set +a          # settings are read from the environment
 
-4. Start PostgreSQL and create the tables
-```
 docker compose up -d --wait db
 python manage.py migrate
-```
-Background tasks run inside the web process unless `CELERY_BROKER_URL` is set. To run them on a worker, start Redis with `docker compose up -d redis`, set the URL as shown in `.env.example`, and run `celery -A financial_services worker`.
-
-5. Run the tests
-```
 pytest
 ```
 
-### Run
-1. Run django server to use the service.
-```
-python manage.py runserver
-```
-2. Create a user and a token, then call the API (see Authentication below)
+Then create a user, give it a token and start the server:
 ```
 python manage.py createsuperuser
 python manage.py drf_create_token <username>
-```
-3. Stop PostgreSQL when you are done. Add `-v` to delete its data as well.
-```
-docker compose down
+python manage.py runserver
+curl -H 'Authorization: Token <token>' http://localhost:8000/api/v1/accounts
 ```
 
-### API
+`docker compose down` stops PostgreSQL; add `-v` to delete its data.
+
+The checks CI runs, locally:
+```
+ruff check .
+mypy
+python manage.py makemigrations --check --dry-run
+pytest
+```
+
+### Background tasks
+One task exists: matching imported bank lines to journal entries. With `CELERY_BROKER_URL` empty it runs inside the web process as soon as the import commits. To run it on a worker, start Redis with `docker compose up -d redis`, set the URL as shown in `.env.example`, and run `celery -A financial_services worker`.
+
+### As a container
+```
+SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(50))')" docker compose --profile app up --build
+```
+This builds the image, runs the migrations once, and starts the web process (gunicorn, as a non-root user) and a Celery worker next to PostgreSQL and Redis. `GET /healthz` answers 200 when the process can reach its database.
+
+With `DEBUG` off the application expects a TLS-terminating proxy in front of it: it redirects plain HTTP to HTTPS, sends HSTS and marks its cookies secure. Without a proxy, every path except `/healthz` answers with a redirect. To try the API directly, send the header the proxy would: `-H 'X-Forwarded-Proto: https'`.
+
+Migrations are not run when the container starts, because several replicas would race. Run `python manage.py migrate` once per release. Statements wait at most `DB_LOCK_TIMEOUT_MS` for a lock, so a migration that cannot get its lock fails fast and does not queue traffic behind it; see section 9 of the modernization notes for which migrations here would need rewriting on a large, live table.
+
+## API
 Every amount is an integer in the minor unit of its currency (cents for USD), in a field named `*_minor`, next to a three-letter currency code. `"balance_minor": 65025, "currency": "USD"` is 650.25 dollars. The reasons are in [docs/adr/0001-money-as-integer-minor-units.md](docs/adr/0001-money-as-integer-minor-units.md).
 
-#### Authentication and permissions
+### Authentication and permissions
 Nothing is public. A program sends a token; the browsable API uses the Django session.
 ```
 python manage.py createsuperuser
@@ -83,7 +92,7 @@ Any authenticated user may read. Writing needs a Django permission, granted to a
 
 A superuser has both. No credentials is 401; a user without the permission is 403.
 
-#### Endpoints
+### Endpoints
 A trailing slash is optional on every path.
 
 | Method | Path | Body or query | Success | Refused with |
@@ -105,20 +114,20 @@ A trailing slash is optional on every path.
 
 There is no `PUT`, `PATCH` or `DELETE` on an entry or a transfer. The journal is append-only, in the API and in the database; a mistake is corrected with a reversal.
 
-#### Lists and paging
+### Lists and paging
 Every list answers with one page:
 ```
 {"next": "http://localhost:8000/api/v1/entries?cursor=cD0xMjM0", "previous": null, "results": [...]}
 ```
 Follow `next` until it is `null`. `page_size` sets the size of a page (default 50, at most 200). Accounts are listed oldest first; transfers, entries and bank lines newest first. Paging is by cursor, not by page number: a page costs the same however deep it is, and rows added while you page are never repeated or skipped. There is no total count.
 
-#### Accounts
+### Accounts
 ```
 {"id": 1, "code": null, "name": "Casper", "type": "asset", "balance_minor": 100000, "currency": "USD", "created_at": "2026-12-05T00:13:02.525337Z", "updated_at": "2026-12-05T00:13:02.525347Z"}
 ```
 The balance of an account is the sum of its lines in the journal, and it changes only when an entry is posted. An opening balance is itself an entry, against the equity account `OPENING-<currency>`, which the API creates when it is first needed. `type` is one of `asset`, `liability`, `equity`, `revenue` and `expense`. `PUT` changes the name and ignores every other field. `DELETE` is refused with 409 while the account holds money (`account_not_empty`) or appears in the journal (`account_has_history`).
 
-#### Transfers and entries
+### Transfers and entries
 A transfer moves `amount_minor` from one asset account to another, as one journal entry: a debit to the destination and a credit to the source. `entry` in the response is the id of that entry:
 ```
 curl -X POST http://localhost:8000/api/v1/transfers \
@@ -141,7 +150,7 @@ curl -X POST http://localhost:8000/api/v1/entries \
 ```
 `POST /api/v1/entries/4/reversal` posts the same lines with the sides swapped. The new entry has `"reverses": 4`, and entry 4 then shows the new id in `reversed_by`. An entry is reversed at most once.
 
-#### Searching the journal
+### Searching the journal
 `GET /api/v1/entries` takes these filters. All are optional and combine with AND:
 
 | Query | Keeps entries |
@@ -156,7 +165,7 @@ curl -X POST http://localhost:8000/api/v1/entries \
 curl -H 'Authorization: Token <token>' 'http://localhost:8000/api/v1/entries?q=rent&date_from=2026-12-01&amount_min=50000'
 ```
 
-#### Repeating a request safely
+### Repeating a request safely
 `POST` on accounts, transfers, entries and reversals accepts an `Idempotency-Key` header of up to 255 characters. Send the same key when you repeat a request and it takes effect once:
 ```
 curl -X POST http://localhost:8000/api/v1/transfers \
@@ -165,7 +174,7 @@ curl -X POST http://localhost:8000/api/v1/transfers \
 ```
 The repeat gets the stored response with the header `Idempotent-Replayed: true`. A key belongs to the user who sent it and is remembered for 48 hours. The design is in [docs/adr/0003-the-idempotency-store.md](docs/adr/0003-the-idempotency-store.md).
 
-#### Bank feeds
+### Bank feeds
 A bank feed is imported per bank account. The bank's own id for each line is the duplicate check, so sending a file again is safe:
 ```
 curl -X POST http://localhost:8000/api/v1/accounts/1/bank-transactions \
@@ -177,7 +186,7 @@ curl -X POST http://localhost:8000/api/v1/accounts/1/bank-transactions \
 ```
 After the import commits, a background task matches each new line to a journal entry on that account with the same amount, dated within three days. `GET` on the same path lists the lines; `matched_entry` is the entry a line was matched to, or `null`.
 
-#### Refusals
+### Refusals
 A request that a rule refuses gets a body with a `code` and a `detail`, for example `{"code": "insufficient_funds", "detail": "Account 1 does not hold 99999999."}`:
 
 | Status | `code` | Meaning |
@@ -211,90 +220,17 @@ The trial balance lists, for every account, the total of its debit lines and of 
 
 The 2021 route `GET /api/v1/transfer/<from>/<to>/<amount>` is gone.
 
-### Current version issues and limitations
+## Limitations
 - No accounting periods: an entry can be posted with any date, and nothing is ever closed.
-- Permissions are global: a user who may post may post to every account. There are no tenants or entities.
+- One set of books. No entities, no tenants, no consolidation; a transfer between currencies is refused.
+- Permissions are global: a user who may post may post to every account. An entry does not record who posted it, and there is no approval step.
 - No machine-readable API description (OpenAPI); this README is the reference.
 - Without an `Idempotency-Key`, a request that is sent twice is executed twice.
-- The API uses the database PK as the account identifier.
-- Not packaged for deployment yet (milestone 5).
+- Accounts are identified by their database primary key.
+- No metrics, tracing or error reporting; logs go to the standard streams.
+- Dependencies are pinned by version, without hashes or a lock file.
 
-The full list, with the milestone that addresses each item, is in [docs/MODERNIZATION.md](docs/MODERNIZATION.md).
-
-# 2021 design notes
-
-This is the design essay written with the 2021 prototype. It is kept as it was, apart from one phrase left over from an earlier Spring Boot version; rewriting this README is a later milestone.
-
-## Solution Design
-Nowadays any digital business asset must be provided as an API. Read more about the API Economy: `https://www.ibm.com/cloud/api-economy`
-
-Even before this definition exploring a business perspective, there were frameworks that maximize the value delivered by developers at higher speeds. Basically, we want a rich set of tools allowing us to create, run, manage and secure our business functions as APIs. It is desired at least the following features, but not limited to:
-- API externalization
-  * API exploration
-  * Self-service sign up
-  * Interactive API testing
-  * App key provisioning
-  * API usage analytics
-  * Rate limit notification
-  * Multiple dev communities
-- API realization
-  * Multi-tenancy
-  * Rate limiting
-  * Runtime policy enforcement
-  * API Deployment
-  * OAuth secutiry management
-  * Data transformation/redaction
-  * Backend service discovery
-  * Version Management
-  * Analytics support
-  * Role-based access control
-  * Environment management
-  * Monitoring and notification
-
-Usually we call such solutions as API Gateways. It's difficult to separate these solutions from some cloud offerings. In fact, the combination of a comprehensive cloud solution and a good API framework may offer the best tradeoffs, since the cloud will provide additional resources, both to developers and infra people.
-
-### Django Rest Framework
-
-With this in mind and to particularly achieve a rapid value deliver by means of TTD development approach, this prototype was built with Django Rest Framework, which includes a lightweight server to be used locally and have a reduced boiler plate with remarkable performance. In this way the developer can work very fast and has at his disposal a very rich set of tools:
-  - Browseable API
-  - Auth Support
-  - Serializers
-  - Throttling
-
-Additionally, Django Rest Framework is cloud agnostic, so, with minimum adaptations the code in this repo can be enhanced to be used in one of the deployment options discussed later in this `README`.
-
-### Deployment Options
-It's not the objective of this documentation to dive on the criterias to choose a particular deployment option. Personally, I would recommend a discussion based on the cloud features:
-- Compute
-- Storage, Backup
-- Messaging
-- Payment
-- Scale
-- Analytics
-- Fault tolerance, High Availability
-- Elasticity
-- Security
-- Identity Management, Authentication and Authorization
-- Monitoring
-
-Here are some well know deployment options:
-- Heroku
-- Cloudfoundry
-- IBM Cloud, It can be deployed on CloudFoundry, Kubernetes and VMs.
-- Openshift
-- AWS, Here is particular interesting because it can be deployed using ElasticBeanstalk, Lambda and on EC2. Probably also on the new Kubernetes service.
-- Boxfuse and AWS
-- Google Cloud
-
-## Possible roadmap
-A financial institution must have multiple services, several partners to interact with and provide a multitude of features to its customers. At least, but not limited to, the IT department should handle the following business process.
-
-![Financial Services](images/services.png)
-
-The best practices, most certainly, must include an hybrid microservices architecture along with an event driven platform. It is impossible and too costly to handle all this in one system and it can not be synchronous.
-
-THIS IS A HUGE CHALLENGE. More on that TBA.
-
-Following is a conceptual architecture
-
-![Architecture](images/architecture.png)
+## History
+- [docs/MODERNIZATION.md](docs/MODERNIZATION.md): the defects of 2021, and one section per milestone.
+- [docs/adr/](docs/adr/): the decisions, each with the alternative that was not taken.
+- [docs/DESIGN_NOTES_2021.md](docs/DESIGN_NOTES_2021.md): the design essay that was this README in 2021, unchanged.

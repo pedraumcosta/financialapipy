@@ -10,6 +10,7 @@ This repository was written in 2021 as a prototype on Django 1.11 and MySQL. Tha
 6. [Milestone 2: the ledger](#6-milestone-2-the-ledger)
 7. [Milestone 3: idempotency and the bank feed](#7-milestone-3-idempotency-and-the-bank-feed)
 8. [Milestone 4: the API](#8-milestone-4-the-api)
+9. [Milestone 5: delivery](#9-milestone-5-delivery)
 
 ## 1. Defects in the 2021 code
 
@@ -169,7 +170,7 @@ Each defect was checked by reading the source. Those marked **reproduced** were 
 | **M2** (section 6) | Double-entry ledger: journal entries and lines, balanced-entry enforcement, immutable entries with reversal, opening-balance migration, trial balance. |
 | **M3** (section 7) | Idempotency keys on posting endpoints, a deduplicating bank-transaction import, one Celery task run on commit. |
 | **M4** (section 8) | DRF viewsets and routers, auth and permissions, pagination, transaction search. |
-| **M5** | Lint and type gates in CI, Dockerfile, README rewritten, further decision records. |
+| **M5** (section 9) | Lint and type gates in CI, Dockerfile, README rewritten, further decision records. |
 
 ## 3. Concurrency: measured results
 
@@ -397,3 +398,57 @@ The entry list runs 2 queries for a page of any size (the entries with their rev
 - **No rate limiting.**
 - **The amount filter has no index.** It is a range test on the lines of each candidate entry. Combined with `q`, `account` or a date range it is cheap; alone on a large journal it scans.
 - **Search is on the memo only**, not on account names or bank descriptions, and there is no ranking.
+
+## 9. Milestone 5: delivery
+
+Branch `modernize/m5-delivery`. The goal: someone else could run, review and deploy it.
+
+### What changed
+
+- **Lint in CI** (`ruff check`): pycodestyle, pyflakes, import order, bugbear, pyupgrade and the Django rules. The formatter is not adopted: applying it would have rewritten about 640 lines in a pull request that is otherwise small.
+- **A type check in CI** (`mypy` with the Django and DRF plugins) on the service layer: `errors`, `ledger`, `locks`, `usecases`, `bank`, `search` and `idempotency`. Views, serializers and tests are not checked.
+- **The deployment checklist in CI**: `manage.py check --deploy --fail-level WARNING` with production settings. It reports nothing. The four HTTPS findings of section 5 are closed: with `DEBUG` off the settings turn on the HTTPS redirect, HSTS with subdomains and preload, and secure cookies. `/healthz` is exempt from the redirect.
+- **A Dockerfile**: Python 3.12 slim, dependencies in their own layer, static files collected at build time and served by WhiteNoise, gunicorn as a non-root user. CI builds it. `docker compose --profile app up` runs the migrations once, then the web process and a worker.
+- **`GET /healthz`**: 200 when the process can reach the database, 503 when it cannot.
+- **`lock_timeout`** on every database connection (`DB_LOCK_TIMEOUT_MS`, default five seconds). A request cancelled by it is answered with 503 `busy` and `Retry-After`, and has written nothing. This closes "there is no `lock_timeout`" in section 5.
+- **The `bigint` limit** (section 5: "fails with an unhandled database error, a 500"). An amount above 2^63 - 1 is refused as `invalid_amount` or `invalid_entry`; a balance that would pass it as `balance_limit_exceeded`, 409; an account id no `bigint` can hold is `account_not_found`.
+- **Logging** to the standard streams, one line per record.
+- **The README** is rewritten as the account of 2021 to 2026. The 2021 design essay moved, unchanged, to `docs/DESIGN_NOTES_2021.md`.
+- The decision records for the ledger rules and the idempotency store were written with their milestones (0002, 0003).
+
+### Checked
+
+On 2026-12-09.
+
+- The image was built and started with `docker compose --profile app up`: the migration container ran and exited, web and worker reported healthy, and the worker registered `match_bank_transactions`. The web process runs as the user `app`.
+- Against that container: `/healthz` answered 200 over plain HTTP. `/api/v1/accounts` over plain HTTP answered 301 to `https://`. With `X-Forwarded-Proto: https` it answered 401 for missing credentials, and responses carried `Strict-Transport-Security: max-age=31536000; includeSubDomains; preload`. The admin's stylesheet was served with its hashed name.
+- The lock-timeout test holds an account's row lock in another session, sets a 100 ms timeout, posts a transfer with an idempotency key and asserts: 503, `Retry-After`, balance unchanged, no key stored, and the retry with the same key succeeds.
+
+Tests: 211, up from 202.
+
+### Migrations on a large, live table
+
+Every migration here runs in seconds on a small database. Several would not be safe as written on a table with millions of rows and traffic, and it is worth saying which and what would replace them.
+
+The model is the float-to-integer change of milestone 1, which is already written the safe way, as three migrations: **expand** (`0004` adds the new columns, nullable or with a default, which PostgreSQL does without rewriting the table), **backfill** (`0005` fills them, in a migration of its own so that no schema lock is held while rows are updated), **contract** (`0006` drops the old column and adds the constraint). On a large table the backfill would also run in batches outside a single transaction, and the application would be deployed between the steps, writing both columns before the contract.
+
+| Migration | What it does as written | On a large, live table |
+|---|---|---|
+| `0006`, `0008`: `AddConstraint` with a `CHECK` | Scans the whole table while holding a lock that blocks reads and writes | Add the constraint `NOT VALID` (instant), then `VALIDATE CONSTRAINT` in a second migration, which scans without blocking writes |
+| `0008`: replaces the non-negative `CHECK` on accounts | Drop and add in one transaction; the add scans | The same two steps, adding the new constraint before dropping the old one |
+| `0013`: `AddIndex` for the trigram and date indexes | `CREATE INDEX` blocks writes to `journal_entry` for the whole build | `AddIndexConcurrently` in a migration with `atomic = False` |
+| `0013`: `AddField` of a non-null foreign key on `idempotency_key` | Safe only because `0012` emptied the table | Add it nullable, backfill, then set `NOT NULL` through a validated `CHECK` |
+| `0009`: opening balances | One transaction, one entry per account | Batches, and idempotent so that it can be resumed |
+
+With `lock_timeout` set, a migration that cannot get its lock within five seconds fails and can be retried, where before it would have waited behind one long transaction while every new query on the table waited behind the migration.
+
+### Deliberately missing after milestone 5
+
+- **No deployment.** The image runs under Compose on one machine. There is no infrastructure code, no registry, no release pipeline and no rollback procedure.
+- **No metrics, tracing or error reporting.** Logs only.
+- **No dependency lock file or hashes**, and no automated dependency updates or vulnerability scan.
+- **No code formatter and a partial type check**, as described above.
+- **No load test.** Every number in this document is from one machine and mostly from one client.
+- **The application connects as the owner of its tables.** A separate role without `TRUNCATE`, and without the right to drop the journal triggers, is the missing half of the append-only guarantee.
+- **Secrets come from environment variables.** There is no secrets manager and no key rotation.
+- **The product gaps** listed at the end of sections 6 to 8: periods and a close, approvals, an audit trail, entities, currencies.
