@@ -7,6 +7,7 @@ lines. The database repeats the rules that matter (see migration 0010): an
 entry that does not balance cannot commit, and a posted entry cannot be
 changed.
 """
+
 from collections import defaultdict, namedtuple
 
 from django.db import transaction
@@ -16,6 +17,7 @@ from django.utils import timezone
 
 from accounts.errors import (
     AccountNotFound,
+    BalanceLimitExceeded,
     EntryAlreadyReversed,
     EntryNotFound,
     InsufficientFunds,
@@ -25,6 +27,11 @@ from accounts.errors import (
 from accounts.models import Account, JournalEntry, JournalLine
 
 Line = namedtuple('Line', 'account_id debit_minor credit_minor')
+
+# The largest value a PostgreSQL bigint holds: about 92 quadrillion in major
+# units of a two-decimal currency. Refused here, by name, before the database
+# refuses it with an error that would reach the client as a 500.
+MAX_MINOR = 2**63 - 1
 
 
 def debit(account_id, amount_minor):
@@ -37,7 +44,7 @@ def credit(account_id, amount_minor):
 
 def is_amount(value):
     # bool is a subclass of int; True is not an amount.
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_MINOR
 
 
 def checked(lines):
@@ -46,7 +53,7 @@ def checked(lines):
         raise InvalidEntry('An entry needs at least two lines.')
     for line in lines:
         if not (is_amount(line.debit_minor) and is_amount(line.credit_minor)):
-            raise InvalidEntry('debit_minor and credit_minor must be non-negative integers.')
+            raise InvalidEntry(f'debit_minor and credit_minor must be integers between 0 and {MAX_MINOR}.')
         if (line.debit_minor > 0) == (line.credit_minor > 0):
             raise InvalidEntry('Each line is a debit or a credit: exactly one side above zero.')
     return lines
@@ -60,6 +67,10 @@ def lock_accounts(account_ids):
     and waiting for the other.
     """
     account_ids = sorted(set(account_ids))
+    for account_id in account_ids:
+        # An id no bigint column can hold is an account that does not exist.
+        if not (isinstance(account_id, int) and 0 < account_id <= MAX_MINOR):
+            raise AccountNotFound(account_id)
     locked = Account.objects.select_for_update().filter(pk__in=account_ids).order_by('pk')
     accounts = {account.pk: account for account in locked}
     for account_id in account_ids:
@@ -68,7 +79,7 @@ def lock_accounts(account_ids):
     return accounts
 
 
-def post_entry(lines, memo, entry_date=None, reverses=None):
+def post_entry(lines, memo, entry_date=None, reverses=None, posted_by=None):
     """
     Post one balanced entry and return it. Either the entry, all its lines
     and every balance change are committed, or nothing is.
@@ -76,18 +87,18 @@ def post_entry(lines, memo, entry_date=None, reverses=None):
     lines = checked(lines)
     with transaction.atomic():
         accounts = lock_accounts(line.account_id for line in lines)
-        return post_to_locked_accounts(accounts, lines, memo, entry_date, reverses)
+        return post_to_locked_accounts(accounts, lines, memo, entry_date, reverses, posted_by)
 
 
-def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=None):
+def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=None, posted_by=None):
     """
     The body of post_entry, for a caller that has already locked `accounts`
     (with lock_accounts, in this transaction) to check a rule of its own.
     """
     lines = checked(lines)
-    debits = defaultdict(int)
-    credits = defaultdict(int)
-    changes = defaultdict(int)
+    debits: defaultdict[str, int] = defaultdict(int)
+    credits: defaultdict[str, int] = defaultdict(int)
+    changes: defaultdict[int, int] = defaultdict(int)
     for line in lines:
         account = accounts[line.account_id]
         debits[account.currency] += line.debit_minor
@@ -103,6 +114,8 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
         account.balance_minor += change
         if account.balance_minor < 0 and not account.may_go_negative:
             raise InsufficientFunds(f'Account {account.pk} does not hold {-change}.')
+        if abs(account.balance_minor) > MAX_MINOR:
+            raise BalanceLimitExceeded(f'Account {account.pk} cannot hold a balance that large.')
 
     for account_id, change in changes.items():
         if change:
@@ -111,6 +124,7 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
         entry_date=entry_date or timezone.localdate(),
         memo=memo,
         reverses=reverses,
+        posted_by=posted_by,
     )
     JournalLine.objects.bulk_create(
         JournalLine(
@@ -125,7 +139,7 @@ def post_to_locked_accounts(accounts, lines, memo, entry_date=None, reverses=Non
     return entry
 
 
-def reverse_entry(entry_id, memo=None):
+def reverse_entry(entry_id, memo=None, posted_by=None):
     """
     Post the entry that undoes `entry_id`: the same lines with debits and
     credits swapped, linked to the original. An entry is reversed at most once.
@@ -139,11 +153,13 @@ def reverse_entry(entry_id, memo=None):
             raise EntryNotFound(entry_id)
         if JournalEntry.objects.filter(reverses=entry).exists():
             raise EntryAlreadyReversed(f'Journal entry {entry_id} has already been reversed.')
-        lines = [
-            Line(line.account_id, line.credit_minor, line.debit_minor)
-            for line in entry.lines.order_by('pk')
-        ]
-        return post_entry(lines, memo or f'Reversal of entry {entry.pk}: {entry.memo}', reverses=entry)
+        lines = [Line(line.account_id, line.credit_minor, line.debit_minor) for line in entry.lines.order_by('pk')]
+        return post_entry(
+            lines,
+            memo or f'Reversal of entry {entry.pk}: {entry.memo}',
+            reverses=entry,
+            posted_by=posted_by,
+        )
 
 
 def with_line_totals(accounts, as_of=None):
@@ -160,7 +176,7 @@ def trial_balance(as_of=None):
     `as_of` keeps entries dated on or before that day.
     """
     accounts = list(with_line_totals(Account.objects.order_by('code', 'pk'), as_of))
-    totals = defaultdict(lambda: {'debit_minor': 0, 'credit_minor': 0})
+    totals: defaultdict[str, dict[str, int]] = defaultdict(lambda: {'debit_minor': 0, 'credit_minor': 0})
     for account in accounts:
         totals[account.currency]['debit_minor'] += account.debit_minor
         totals[account.currency]['credit_minor'] += account.credit_minor
@@ -181,6 +197,7 @@ def balance_from_lines(account):
 def accounts_out_of_balance():
     """Accounts whose cached balance is not the sum of their lines. Empty when the ledger is sound."""
     return [
-        account for account in with_line_totals(Account.objects.order_by('pk'))
+        account
+        for account in with_line_totals(Account.objects.order_by('pk'))
         if account.balance_minor != balance_from_lines(account)
     ]

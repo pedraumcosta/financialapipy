@@ -1,26 +1,21 @@
-from django.urls import path
+from django.urls import include, path
+from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
+from rest_framework.routers import SimpleRouter
+
 from . import views
 
+# '/?' makes the trailing slash optional. The 2021 API had it on the account
+# list and nowhere else; both forms of every path are accepted.
+router = SimpleRouter()
+router.trailing_slash = '/?'
+router.register('accounts', views.AccountViewSet, basename='account')
+router.register('transfers', views.TransferViewSet, basename='transfer')
+router.register('entries', views.EntryViewSet, basename='entry')
 
 urlpatterns = [
-    path(
-        'api/v1/accounts/<int:pk>',
-        views.get_delete_update_account,
-        name='get_delete_update_account'
-    ),
-    path(
-        'api/v1/accounts/',
-        views.get_post_accounts,
-        name='get_post_accounts'
-    ),
-    path(
-        'api/v1/transfers',
-        views.post_transfer,
-        name='post_transfer'
-    ),
-    path(
-        'api/v1/trial-balance',
-        views.get_trial_balance,
-        name='get_trial_balance'
-    ),
+    path('api/v1/', include(router.urls)),
+    path('api/v1/trial-balance', views.get_trial_balance, name='trial-balance'),
+    # The OpenAPI description, generated from the views, and a page to read it.
+    path('api/v1/schema', SpectacularAPIView.as_view(), name='schema'),
+    path('api/v1/docs', SpectacularSwaggerView.as_view(url_name='schema'), name='docs'),
 ]

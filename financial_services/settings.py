@@ -20,8 +20,11 @@ from django.core.exceptions import ImproperlyConfigured
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def env_bool(name):
-    return os.environ.get(name, '').strip().lower() in {'1', 'true', 'yes', 'on'}
+def env_bool(name, default=False):
+    value = os.environ.get(name, '').strip().lower()
+    if not value:
+        return default
+    return value in {'1', 'true', 'yes', 'on'}
 
 
 def env_list(name):
@@ -39,8 +42,7 @@ SECRET_KEY = os.environ.get('SECRET_KEY', '')
 if not SECRET_KEY:
     if not DEBUG:
         raise ImproperlyConfigured(
-            'SECRET_KEY is not set. Set it in the environment, or set DEBUG=1 '
-            'for local development (see .env.example).'
+            'SECRET_KEY is not set. Set it in the environment, or set DEBUG=1 for local development (see .env.example).'
         )
     # The prefix makes `manage.py check --deploy` flag this key (security.W009).
     SECRET_KEY = 'django-insecure-local-development-only'
@@ -58,19 +60,48 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'django.contrib.postgres',
     'accounts',
-    'rest_framework'
+    'rest_framework',
+    'rest_framework.authtoken',
+    'drf_spectacular',
 ]
 
 REST_FRAMEWORK = {
-    # Use Django's standard `django.contrib.auth` permissions,
-    # or allow read-only access for unauthenticated users.
-    'DEFAULT_PERMISSION_CLASSES': [],
-    'TEST_REQUEST_DEFAULT_FORMAT': 'json'
+    # A token for programs, the session for the browsable API. The token
+    # class is first, so a request with no credentials gets 401, not 403.
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        'rest_framework.authentication.TokenAuthentication',
+        'rest_framework.authentication.SessionAuthentication',
+    ],
+    # Nothing is public. Views that write ask for more (accounts/permissions.py).
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.IsAuthenticated',
+    ],
+    'EXCEPTION_HANDLER': 'accounts.api_errors.exception_handler',
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    'TEST_REQUEST_DEFAULT_FORMAT': 'json',
+}
+
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'financialapipy',
+    'DESCRIPTION': 'A double-entry ledger API. Amounts are integers in minor units (cents for USD).',
+    'VERSION': '1.0.0',
+    'SCHEMA_PATH_PREFIX': '/api/v1',
+    'SERVE_INCLUDE_SCHEMA': False,
+    # Like everything else, the description is for users of the API.
+    'SERVE_PERMISSIONS': ['rest_framework.permissions.IsAuthenticated'],
+    'POSTPROCESSING_HOOKS': [
+        'drf_spectacular.hooks.postprocess_schema_enums',
+        'accounts.schema.without_trailing_slashes',
+    ],
 }
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # Serves the admin's and the browsable API's static files from the
+    # application process, so the container needs no web server beside it.
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -113,8 +144,31 @@ DATABASES = {
         'PASSWORD': os.environ.get('DB_PASSWORD', ''),
         'HOST': os.environ.get('DB_HOST', '127.0.0.1'),
         'PORT': os.environ.get('DB_PORT', '5432'),
+        'OPTIONS': {
+            # How long a statement waits for a lock before PostgreSQL cancels
+            # it. Without it a request waits for as long as another session
+            # holds its row, and a migration that needs a table lock queues
+            # behind one long transaction while every later query queues
+            # behind the migration. With it, the request gets a 503 it can
+            # retry and the migration fails fast and is run again.
+            'options': f'-c lock_timeout={int(os.environ.get("DB_LOCK_TIMEOUT_MS", "5000"))}',
+        },
     }
 }
+
+
+# Celery
+# With no broker configured, a task runs in the calling process when it is
+# sent: enough for development and for the tests, and no worker is needed.
+# Set CELERY_BROKER_URL (docker-compose.yml starts a Redis) to use a worker.
+
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', '')
+CELERY_TASK_ALWAYS_EAGER = not CELERY_BROKER_URL
+CELERY_TASK_EAGER_PROPAGATES = True
+# Acknowledge after the task ran, so a worker that dies mid-task leaves it
+# for another. Tasks must therefore be safe to run twice.
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_IGNORE_RESULT = True
 
 
 # Password validation
@@ -152,6 +206,54 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
 STATIC_URL = '/static/'
+STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {
+        # Hashed file names and compressed copies, built by collectstatic.
+        # In development the files are served as they are.
+        'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'
+        if DEBUG
+        else 'whitenoise.storage.CompressedManifestStaticFilesStorage',
+    },
+}
+
+
+# HTTPS
+# https://docs.djangoproject.com/en/5.2/topics/security/#ssl-https
+# On whenever DEBUG is off. The application is expected to run behind a
+# proxy or load balancer that terminates TLS.
+
+if not DEBUG:
+    SECURE_SSL_REDIRECT = env_bool('SECURE_SSL_REDIRECT', default=True)
+    # A load balancer checks health over plain HTTP, from inside the network.
+    SECURE_REDIRECT_EXEMPT = [r'^healthz$']
+    SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', str(365 * 24 * 60 * 60)))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    # Only when the proxy in front sets this header itself on every request
+    # and strips it from what clients send; otherwise a client could claim
+    # that a plain request was secure.
+    if env_bool('TRUST_PROXY_HEADERS'):
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+
+# Logging: one line per record on the standard streams, where a container
+# runtime collects them.
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'line': {'format': '{asctime} {levelname} {name} {message}', 'style': '{'},
+    },
+    'handlers': {
+        'console': {'class': 'logging.StreamHandler', 'formatter': 'line'},
+    },
+    'root': {'handlers': ['console'], 'level': os.environ.get('LOG_LEVEL', 'INFO')},
+}
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field

@@ -6,6 +6,8 @@ from accounts.errors import (  # noqa: F401  (the errors are part of this module
     AccountHasHistory,
     AccountNotEmpty,
     AccountNotFound,
+    BalanceLimitExceeded,
+    Busy,
     CurrencyMismatch,
     DomainError,
     EntryAlreadyReversed,
@@ -13,6 +15,7 @@ from accounts.errors import (  # noqa: F401  (the errors are part of this module
     InsufficientFunds,
     InvalidAmount,
     InvalidEntry,
+    NotABankAccount,
     NotAnAssetAccount,
     SameAccount,
     UnbalancedEntry,
@@ -33,7 +36,7 @@ def opening_balance_account(currency):
     return account
 
 
-def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, code=None):
+def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, code=None, posted_by=None):
     """
     Create an account. An opening balance is not a number written on the
     account: it is an entry between the account and the opening-balance
@@ -47,12 +50,12 @@ def open_account(name, currency='USD', balance_minor=0, type=AccountType.ASSET, 
                 lines = [ledger.debit(account.pk, balance_minor), ledger.credit(equity.pk, balance_minor)]
             else:
                 lines = [ledger.debit(equity.pk, balance_minor), ledger.credit(account.pk, balance_minor)]
-            ledger.post_entry(lines, memo='Opening balance')
+            ledger.post_entry(lines, memo='Opening balance', posted_by=posted_by)
             account.refresh_from_db()
         return account
 
 
-def transfer(from_account_id, to_account_id, amount_minor):
+def transfer(from_account_id, to_account_id, amount_minor, posted_by=None):
     """
     Move amount_minor from one asset account to another and return the
     Transfer that records it. The money moves in one journal entry: a debit
@@ -84,6 +87,7 @@ def transfer(from_account_id, to_account_id, amount_minor):
             accounts,
             [ledger.debit(destination.pk, amount_minor), ledger.credit(source.pk, amount_minor)],
             memo=f'Transfer from account {source.pk} to account {destination.pk}',
+            posted_by=posted_by,
         )
         return Transfer.objects.create(
             from_account=source,

@@ -1,6 +1,7 @@
 import pytest
 from django.db import IntegrityError, transaction
 from django.db.models import F, ProtectedError
+
 from accounts.models import Account, Transfer
 
 pytestmark = pytest.mark.django_db
@@ -47,18 +48,14 @@ def test_database_refuses_a_transfer_that_is_not_positive(amount_minor):
     basil = Account.objects.create(name='Basil')
 
     with pytest.raises(IntegrityError, match='transfer_amount_minor_positive'):
-        Transfer.objects.create(
-            from_account=casper, to_account=basil, amount_minor=amount_minor, currency='USD'
-        )
+        Transfer.objects.create(from_account=casper, to_account=basil, amount_minor=amount_minor, currency='USD')
 
 
 def test_database_refuses_a_transfer_to_the_same_account():
     casper = Account.objects.create(name='Casper')
 
     with pytest.raises(IntegrityError, match='transfer_accounts_differ'):
-        Transfer.objects.create(
-            from_account=casper, to_account=casper, amount_minor=100, currency='USD'
-        )
+        Transfer.objects.create(from_account=casper, to_account=casper, amount_minor=100, currency='USD')
 
 
 def test_an_account_named_in_a_transfer_cannot_be_deleted():

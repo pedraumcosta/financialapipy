@@ -1,5 +1,6 @@
 class DomainError(Exception):
     """A business rule refused the request. `code` names the rule for API clients."""
+
     code = 'domain_error'
 
 
@@ -55,3 +56,17 @@ class UnbalancedEntry(DomainError):
 
 class EntryAlreadyReversed(DomainError):
     code = 'entry_already_reversed'
+
+
+class NotABankAccount(DomainError):
+    code = 'not_a_bank_account'
+
+
+class BalanceLimitExceeded(DomainError):
+    code = 'balance_limit_exceeded'
+
+
+class Busy(DomainError):
+    """Another request holds a lock this one needs, and has held it for longer than the lock timeout."""
+
+    code = 'busy'

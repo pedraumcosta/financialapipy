@@ -136,3 +136,10 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+
+# Editors
+.idea/
+.vscode/
+
+# collectstatic output
+staticfiles/

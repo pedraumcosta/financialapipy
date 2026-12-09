@@ -1,0 +1,62 @@
+"""
+How a refused request looks to a client.
+
+A 400 means the body could not be read as a request at all. A DomainError is
+a request that was understood and then refused by a business rule: 409 when
+the refusal comes from the current state of an account or an entry, 422
+when the request is wrong whatever that state is.
+"""
+
+from django.db import OperationalError
+from rest_framework import status
+from rest_framework.response import Response
+from rest_framework.views import exception_handler as drf_exception_handler
+
+from accounts import errors
+
+ERROR_STATUS = {
+    errors.AccountNotFound: status.HTTP_404_NOT_FOUND,
+    errors.EntryNotFound: status.HTTP_404_NOT_FOUND,
+    errors.InsufficientFunds: status.HTTP_409_CONFLICT,
+    errors.AccountNotEmpty: status.HTTP_409_CONFLICT,
+    errors.AccountHasHistory: status.HTTP_409_CONFLICT,
+    errors.EntryAlreadyReversed: status.HTTP_409_CONFLICT,
+    errors.BalanceLimitExceeded: status.HTTP_409_CONFLICT,
+    errors.Busy: status.HTTP_503_SERVICE_UNAVAILABLE,
+    errors.InvalidAmount: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    errors.SameAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    errors.CurrencyMismatch: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    errors.NotAnAssetAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    errors.NotABankAccount: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    errors.InvalidEntry: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    errors.UnbalancedEntry: status.HTTP_422_UNPROCESSABLE_ENTITY,
+}
+
+
+RETRY_AFTER_SECONDS = 1
+
+
+def error_response(error):
+    body = {'code': error.code, 'detail': str(error)}
+    response = Response(body, status=ERROR_STATUS[type(error)])
+    if isinstance(error, errors.Busy):
+        response['Retry-After'] = str(RETRY_AFTER_SECONDS)
+    return response
+
+
+def is_lock_timeout(exception):
+    # PostgreSQL 55P03, lock_not_available: the statement waited for a lock
+    # for longer than lock_timeout and was cancelled.
+    cause = exception.__cause__
+    return isinstance(exception, OperationalError) and getattr(cause, 'sqlstate', None) == '55P03'
+
+
+def exception_handler(exception, context):
+    """DRF's handler, plus the business rules: a view can let a DomainError escape."""
+    if isinstance(exception, errors.DomainError):
+        return error_response(exception)
+    if is_lock_timeout(exception):
+        # Nothing was written: the transaction the statement was in is gone.
+        # The client may send the same request again.
+        return error_response(errors.Busy('Another request is using the same account. Try again.'))
+    return drf_exception_handler(exception, context)
